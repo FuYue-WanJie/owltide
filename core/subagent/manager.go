@@ -481,8 +481,13 @@ func (m *Manager) deliver(s *Session) {
 	if m.opts.SessLog != nil {
 		// Injected at the next model call AND appended now: resume
 		// rebuild order then matches what the model saw.
-		_ = m.opts.SessLog.Append(assistant)
-		_ = m.opts.SessLog.Append(toolMsg)
+		if err := m.opts.SessLog.AppendMessages(assistant, toolMsg); err != nil {
+			m.mu.Lock()
+			s.Delivered = false
+			m.mu.Unlock()
+			m.event("delivery_error", map[string]any{"id": s.ID})
+			return
+		}
 	}
 	if p := m.parent(); p != nil {
 		p.PushResult(assistant, toolMsg)

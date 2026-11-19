@@ -368,7 +368,7 @@ func setup(resumeID string, router, api bool) (agent.Options, func(), *subagent.
 	compactOpts := &agent.CompactOptions{
 		ContextTokens: resolvedContextTokens(cfg),
 		Ratio:         cfg.Budget.CompactRatio(),
-		Persist:       compMgr.Append,
+		Persist:       compMgr.AppendBatch,
 		OnFold: func(res compaction.Result) {
 			_ = decision.AppendEvent(platform.ConfigDir(home)+"/logs", "compaction",
 				map[string]any{
@@ -661,6 +661,7 @@ func runChat(resumeID string, router, api bool) {
 	ctx, stop := withSignal()
 	defer stop()
 
+	opts.OnDelta = func(s string) { fmt.Print(s) }
 	a := agent.New(opts)
 	restoreSession(a, resumeID)
 	mgr.SetParent(a)
@@ -682,8 +683,6 @@ func runChat(resumeID string, router, api bool) {
 		if handleAllowCommand(permSvc, text) {
 			continue
 		}
-		opts.OnDelta = func(s string) { fmt.Print(s) }
-		a = agent.NewWithHistory(a, opts)
 		reply, err := a.Run(ctx, text)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "\nerror:", err)
@@ -733,15 +732,31 @@ func restoreSession(a *agent.Agent, resumeID string) {
 	if resumeID == "" {
 		return
 	}
-	msgs, _, err := sessionlog.RebuildWithWarning(
+	msgs, logWarning, err := sessionlog.RebuildWithWarning(
 		filepath.Join(sessionsDir(), resumeID, "messages.jsonl"))
 	must(err)
+	if logWarning != "" {
+		fmt.Fprintln(os.Stderr, "warning:", logWarning)
+	}
 	n, warn := a.RestoreHistoryRepaired(msgs)
 	if warn != "" {
 		fmt.Fprintln(os.Stderr, "warning:", warn)
 	}
-	fmt.Printf("resumed session %s (%d messages, %d tool calls repaired)\n",
-		resumeID, len(msgs), n)
+	// P2b-M7: replay the persisted compaction records over the rebuilt
+	// history, so the resumed context matches the compacted one the
+	// interrupted process was using. No records -> full history.
+	recs, rwarn, err := compaction.New(storeDir()+"/compaction", resumeID).Load()
+	must(err)
+	if rwarn != "" {
+		fmt.Fprintln(os.Stderr, "warning:", rwarn)
+	}
+	applied := len(recs)
+	if cwarn := a.ApplyCompaction(recs); cwarn != "" {
+		fmt.Fprintln(os.Stderr, "warning:", cwarn)
+		applied = 0
+	}
+	fmt.Printf("resumed session %s (%d messages, %d tool calls repaired, %d folds replayed)\n",
+		resumeID, len(msgs), n, applied)
 }
 
 // runServe hosts the read-only HTTP API. Bind address defaults to

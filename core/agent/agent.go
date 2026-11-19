@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/FuYue-WanJie/owltide/core/compaction"
 	"github.com/FuYue-WanJie/owltide/core/config"
 	"github.com/FuYue-WanJie/owltide/core/decision"
 	"github.com/FuYue-WanJie/owltide/core/guard"
@@ -97,7 +98,9 @@ func (a *Agent) routerAllowed(name string) bool {
 func (a *Agent) logMsg(m model.Message) {
 	a.messages = append(a.messages, m)
 	if a.opts.SessLog != nil {
-		_ = a.opts.SessLog.Append(m) // persistence errors surface on rebuild
+		if err := a.opts.SessLog.Append(m); err != nil {
+			a.historyErr = err
+		}
 	}
 }
 
@@ -123,6 +126,11 @@ type Agent struct {
 	loops *loopDetector
 	// loopStopped marks a loop-detector termination for the log.
 	loopStopped bool
+	// Compaction tracks committed folds separately from the original log.
+	compactRecords []compaction.Record
+	compactOffset  int
+	compactErr     error
+	historyErr     error
 	// routerStrikes counts CONSECUTIVE router-mode violations within
 	// one run turn; an allowed tool call resets it. Three in a row end
 	// the turn (routerStopped) instead of feeding the model another
@@ -345,6 +353,8 @@ func (a *Agent) Run(ctx context.Context, userText string) (string, error) {
 	// Reset the per-turn router-violation strike counter.
 	a.routerStrikes = 0
 	a.routerStopped = false
+	a.loops = &loopDetector{cfg: a.opts.Loop}
+	a.loopStopped = false
 
 	a.logMsg(model.Message{Role: model.RoleUser, Content: userText})
 
@@ -359,6 +369,10 @@ func (a *Agent) Run(ctx context.Context, userText string) (string, error) {
 		abortReason string // non-empty on abort paths: passed to OnRunEnd
 	)
 	for {
+		if a.historyErr != nil {
+			runErr = fmt.Errorf("session log: %w", a.historyErr)
+			break
+		}
 		if ctx.Err() != nil {
 			runErr = ctx.Err()
 			// Context cancellation (Ctrl-C, parent teardown) is an
@@ -457,6 +471,12 @@ func (a *Agent) Run(ctx context.Context, userText string) (string, error) {
 	// P2b-M6: compaction only at the turn boundary, after the turn's
 	// answer is final — never mid-turn, never on a tool pair.
 	_ = a.maybeCompact()
+	if runErr == nil && a.historyErr != nil {
+		runErr = fmt.Errorf("session log: %w", a.historyErr)
+	}
+	if runErr == nil && a.compactErr != nil {
+		runErr = a.compactErr
+	}
 
 	a.logTurn(start, userText, toolRecs, len(toolRecs) == 0, runErr, budgetStop, turnPrompt, turnCompl)
 	return final, runErr

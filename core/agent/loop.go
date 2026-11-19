@@ -214,6 +214,18 @@ var loopReminder = "System: you are repeating the same tool call with the same r
 // the model (a view, never persisted into history).
 func (a *Agent) viewForModel() []model.Message {
 	notices := a.takeNotices()
+	if len(notices) > 0 {
+		if a.opts.SessLog != nil {
+			// The manager already durably wrote these pairs. Read them
+			// in canonical log order; do not duplicate or temporarily
+			// append them after a newer user message.
+			if err := a.refreshHistory(); err != nil {
+				a.historyErr = err
+			}
+		} else {
+			a.messages = append(a.messages, notices...)
+		}
+	}
 	out := a.messages
 	if a.todo != nil {
 		if r := a.todo.restate(); r != "" {
@@ -225,9 +237,6 @@ func (a *Agent) viewForModel() []model.Message {
 		if r := a.opts.GoalInject(); r != "" {
 			out = append(out, model.Message{Role: model.RoleUser, Content: r})
 		}
-	}
-	for _, n := range notices {
-		out = append(out, n)
 	}
 	return out
 }

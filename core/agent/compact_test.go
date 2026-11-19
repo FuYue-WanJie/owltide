@@ -28,7 +28,7 @@ func compactAgent(t *testing.T, ctxTokens int, ratio float64) (*Agent, *[]compac
 	var recs []compaction.Record
 	opts.Compact = &CompactOptions{
 		ContextTokens: ctxTokens, Ratio: ratio,
-		Persist: func(r compaction.Record) error { recs = append(recs, r); return nil },
+		Persist: func(rs []compaction.Record) error { recs = append(recs, rs...); return nil },
 	}
 	return New(opts), &recs
 }
@@ -51,12 +51,17 @@ func TestCompactAtTurnBoundary(t *testing.T) {
 	}
 }
 
-// TestPrefixHashChangesOnlyOnFold: the prefix hash is stable across
-// no-op turns and changes exactly when a fold happens.
-func TestPrefixHashChangesOnlyOnFold(t *testing.T) {
+// TestPrefixHashStableAcrossFold: the stable prefix hash (system +
+// tool schemas) is unaffected by a fold, and the system message itself
+// survives at the head. The earlier version of this test asserted the
+// hash CHANGED on a fold; that only held because the fold wrongly
+// dropped the system message. What breaks on a fold is the provider's
+// message-prefix cache, which this field does not model.
+func TestPrefixHashStableAcrossFold(t *testing.T) {
 	a, _ := compactAgent(t, 100000, 0.7) // never over threshold
 	h0 := a.prefixHash
 	a.logMsg(model.Message{Role: model.RoleUser, Content: "hi"})
+	a.logMsg(model.Message{Role: model.RoleAssistant, Content: "hello"})
 	if a.maybeCompact() {
 		t.Fatal("no fold expected under threshold")
 	}
@@ -73,15 +78,17 @@ func TestPrefixHashChangesOnlyOnFold(t *testing.T) {
 	if !a.maybeCompact() {
 		t.Fatal("fold expected")
 	}
-	h1 := a.prefixHash
-	if h1 == h0 {
-		t.Fatal("prefix hash must change on a fold")
+	if a.prefixHash != h0 {
+		t.Fatal("stable prefix hash changed on a fold")
 	}
-	// A follow-up no-op keeps the new hash.
+	if a.messages[0].Role != model.RoleSystem {
+		t.Fatalf("system prompt lost after fold: head role=%q", a.messages[0].Role)
+	}
+	// A follow-up no-op is a no-op for the hash too.
 	if a.maybeCompact() {
 		t.Fatal("unexpected second fold")
 	}
-	if a.prefixHash != h1 {
+	if a.prefixHash != h0 {
 		t.Fatal("prefix changed on a no-op boundary")
 	}
 }

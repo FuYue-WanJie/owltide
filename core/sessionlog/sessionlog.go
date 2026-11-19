@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -39,18 +40,45 @@ func Open(root, sessionID string) (*Log, error) {
 }
 
 // Append writes one message as a single JSON line and fsyncs.
-func (l *Log) Append(m model.Message) error {
-	b, err := json.Marshal(m)
+func (l *Log) Append(m model.Message) error { return l.AppendMessages(m) }
+
+// AppendMessages keeps a synthetic tool-call/result pair adjacent even
+// when the main agent and subagent delivery write concurrently.
+func (l *Log) AppendMessages(messages ...model.Message) error {
+	var data []byte
+	for _, m := range messages {
+		b, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		data = append(data, b...)
+		data = append(data, '\n')
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n, err := l.f.Write(data)
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if _, err := l.f.Write(b); err != nil {
-		return err
+	if n != len(data) {
+		return io.ErrShortWrite
 	}
 	return l.f.Sync()
+}
+
+// Snapshot reads the authoritative sequence under the writer lock.
+// Compaction uses it only at boundaries or on queued async delivery.
+func (l *Log) Snapshot() ([]model.Message, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	msgs, warning, err := RebuildWithWarning(l.f.Name())
+	if err != nil {
+		return nil, err
+	}
+	if warning != "" {
+		return nil, fmt.Errorf("%s", warning)
+	}
+	return msgs, nil
 }
 
 // Close closes the underlying file.

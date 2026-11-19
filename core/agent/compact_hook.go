@@ -1,57 +1,98 @@
 package agent
 
-// P2b-M6: compaction trigger at turn boundaries. The hook runs once per
-// completed turn (never mid-turn): it may shrink a.messages by folding
-// old turns into summaries, which is the ONLY point the request prefix
-// changes. The sessionlog stays untouched (single source of truth).
-
 import (
+	"fmt"
+
 	"github.com/FuYue-WanJie/owltide/core/compaction"
 	"github.com/FuYue-WanJie/owltide/core/model"
 )
 
-// CompactOptions configures the agent-side trigger.
+// CompactOptions configures a turn-boundary pass. Persist commits the
+// entire pass atomically before its view is installed in memory.
 type CompactOptions struct {
-	// ContextTokens is the resolved model context window (the only
-	// denominator).
 	ContextTokens int
-	// Ratio is budget.compact_at (0 disables).
-	Ratio float64
-	// Persist stores a record; nil keeps records in memory only.
-	Persist func(compaction.Record) error
-	// OnFold reports each applied fold (decisions event sink).
-	OnFold func(compaction.Result)
+	Ratio         float64
+	Persist       func([]compaction.Record) error
+	OnFold        func(compaction.Result)
 }
 
-// maybeCompact runs one compaction pass at the called turn boundary.
-// It returns true when the in-memory history changed.
+// refreshHistory reconciles asynchronous deliveries with the canonical
+// sessionlog ordering. The manager may have appended a pair between
+// two main-agent writes; a positional prefix offset is safe only after
+// the full log and committed records have been reconciled.
+func (a *Agent) refreshHistory() error {
+	if a.opts.SessLog == nil {
+		return nil
+	}
+	full, err := a.opts.SessLog.Snapshot()
+	if err != nil {
+		return err
+	}
+	next, warning := compaction.ApplyRecords(full, a.compactRecords)
+	if warning != "" {
+		return fmt.Errorf("%s", warning)
+	}
+	system := a.messages[0]
+	a.messages = append([]model.Message{system}, next...)
+	a.compactOffset = len(full) - len(next)
+	return nil
+}
+
+// maybeCompact runs only at a Run boundary. Failed session writes
+// disable compaction, and a failed compaction commit leaves both the
+// live history and the committed-record set unchanged.
 func (a *Agent) maybeCompact() bool {
-	if a.opts.Compact == nil || a.opts.Compact.ContextTokens <= 0 {
+	if a.opts.Compact == nil || a.opts.Compact.ContextTokens <= 0 || a.historyErr != nil {
+		return false
+	}
+	a.compactErr = nil
+	if err := a.refreshHistory(); err != nil {
+		a.compactErr = fmt.Errorf("compaction: history snapshot: %w", err)
 		return false
 	}
 	res := compaction.Compact(a.messages, compaction.Options{
-		ContextTokens: a.opts.Compact.ContextTokens,
-		Ratio:         a.opts.Compact.Ratio,
+		ContextTokens: a.opts.Compact.ContextTokens, Ratio: a.opts.Compact.Ratio,
+		SourceOffset: a.compactOffset - 1, // generated system message is not in sessionlog
 	})
 	if !res.Changed {
 		return false
 	}
-	a.messages = res.Messages
 	if a.opts.Compact.Persist != nil {
-		for _, r := range res.NewRecords {
-			_ = a.opts.Compact.Persist(r)
+		if err := a.opts.Compact.Persist(res.NewRecords); err != nil {
+			a.compactErr = fmt.Errorf("compaction: persist pass: %w", err)
+			return false
 		}
 	}
+	a.compactOffset += len(a.messages) - len(res.Messages)
+	a.messages = res.Messages
+	a.compactRecords = append(a.compactRecords, res.NewRecords...)
 	if a.opts.Compact.OnFold != nil {
-		a.opts.Compact.OnFold(res)
+		for _, r := range res.NewRecords {
+			a.opts.Compact.OnFold(compaction.Result{Changed: true, Level: r.Level, Span: r.Span,
+				Kept: r.Kept, Before: r.Before, After: r.After})
+		}
 	}
-	// The prefix changed exactly here (by design); recompute so a
-	// later no-op turn keeps the new hash.
-	a.prefixHash = a.computePrefixHash()
+	// prefixHash describes only the unchanged system prompt and schemas.
 	return true
 }
 
-// fullHistory returns the un-compacted history (for context_expand /
-// context_search): the compacted array is not enough, so callers use
-// the sessionlog rebuild.
-func (a *Agent) fullHistory() []model.Message { return a.messages }
+// ApplyCompaction is called after RestoreHistoryRepaired on --resume.
+// Records use raw sessionlog coordinates, without the generated system
+// message. Older summary blocks are reinstalled verbatim.
+func (a *Agent) ApplyCompaction(records []compaction.Record) string {
+	if len(records) == 0 {
+		return ""
+	}
+	full := a.messages[1:]
+	next, warning := compaction.ApplyRecords(full, records)
+	if warning != "" {
+		// Never append new folds behind an unusable persisted prefix.
+		// The complete original log remains available to the session.
+		a.opts.Compact = nil
+		return warning
+	}
+	a.messages = append([]model.Message{a.messages[0]}, next...)
+	a.compactOffset = len(full) - len(next)
+	a.compactRecords = append([]compaction.Record(nil), records...)
+	return ""
+}

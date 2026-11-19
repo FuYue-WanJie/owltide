@@ -325,6 +325,54 @@ func TestRecordRoundTripAndApply(t *testing.T) {
 	}
 }
 
+// TestMultiFoldReplay: records replayed in order reproduce the live
+// array across several folds. Spans are expressed in the history as it
+// stood at fold time, so a rebuild must REPLAY the transformations
+// instead of treating every span as an absolute index.
+func TestMultiFoldReplay(t *testing.T) {
+	build := func(from, n int) []model.Message {
+		var out []model.Message
+		for i := from; i < from+n; i++ {
+			out = append(out, buildTurn(i, 3000)...)
+		}
+		return out
+	}
+	full := build(0, 4)
+	live := full
+	var recs []Record
+	next := 4
+	for pass := 0; pass < 3; pass++ {
+		res := Compact(live, Options{ContextTokens: 900, Ratio: 0.7, SourceOffset: len(full) - len(live)})
+		if !res.Changed {
+			t.Fatalf("pass %d folded nothing", pass)
+		}
+		recs = append(recs, res.NewRecords...)
+		live = res.Messages
+		rebuilt, warn := ApplyRecords(full, recs)
+		if warn != "" {
+			t.Fatalf("pass %d: %s", pass, warn)
+		}
+		if len(rebuilt) != len(live) {
+			t.Fatalf("pass %d: rebuilt %d messages, live %d", pass, len(rebuilt), len(live))
+		}
+		for i := range live {
+			if rebuilt[i].Role != live[i].Role || rebuilt[i].Content != live[i].Content ||
+				len(rebuilt[i].ToolCalls) != len(live[i].ToolCalls) {
+				t.Fatalf("pass %d, message %d differs:\nrebuilt=%q\nlive=%q",
+					pass, i, firstLine(rebuilt[i].Content), firstLine(live[i].Content))
+			}
+		}
+		// More completed turns arrive before the next fold.
+		more := build(next, 4)
+		next += 4
+		full = append(full, more...)
+		live = append(append([]model.Message{}, live...), more...)
+	}
+	if len(recs) < 2 {
+		t.Fatalf("expected at least two records, got %d", len(recs))
+	}
+}
+
 func TestTornRecordFallsBack(t *testing.T) {
 	dir := t.TempDir()
 	m := New(dir, "sess-torn")

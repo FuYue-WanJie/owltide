@@ -27,6 +27,7 @@
 package compaction
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -37,6 +38,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/FuYue-WanJie/owltide/core/model"
 )
@@ -78,32 +80,72 @@ func (m *Manager) path() string {
 	return filepath.Join(m.Dir, m.SessionID+".jsonl")
 }
 
-// Append writes one record (append-only, one JSON line).
-func (m *Manager) Append(r Record) error {
+// Append commits a single fold. AppendBatch commits a complete pass as
+// one JSONL frame, so a torn final frame never exposes half a pass.
+func (m *Manager) Append(r Record) error { return m.AppendBatch([]Record{r}) }
+
+func (m *Manager) AppendBatch(records []Record) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := os.MkdirAll(m.Dir, 0o755); err != nil {
+	if len(records) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(m.Dir, 0o700); err != nil {
 		return err
 	}
-	if r.TS == "" {
-		r.TS = time.Now().UTC().Format(time.RFC3339)
-	}
-	b, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile(m.path(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(m.path(), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = f.Write(append(b, '\n'))
-	return err
+	data, err := os.ReadFile(m.path())
+	if err != nil {
+		return err
+	}
+	// Only incomplete trailing bytes may be removed; valid frames and
+	// summary blocks are immutable. Corrupt interior lines fail closed.
+	clean := bytes.LastIndexByte(data, '\n') + 1
+	if _, _, err := decodeRecords(data[:clean]); err != nil {
+		return err
+	}
+	if err := f.Truncate(int64(clean)); err != nil {
+		return err
+	}
+	if _, err := f.Seek(int64(clean), 0); err != nil {
+		return err
+	}
+	batch := append([]Record(nil), records...)
+	for i := range batch {
+		if batch[i].TS == "" {
+			batch[i].TS = time.Now().UTC().Format(time.RFC3339)
+		}
+	}
+	frame, err := json.Marshal(struct {
+		Records []Record `json:"records"`
+	}{batch})
+	if err != nil {
+		return err
+	}
+	frame = append(frame, '\n')
+	if n, err := f.Write(frame); err != nil || n != len(frame) {
+		_ = f.Truncate(int64(clean))
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("compaction: short write")
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Truncate(int64(clean))
+		_ = f.Sync()
+		return err
+	}
+	return nil
 }
 
-// Load returns all records in order. A missing file yields (nil, nil);
-// a torn final line is dropped with a warning (crash safety).
-func (m *Manager) Load() (records []Record, warning string, err error) {
+// Load accepts both legacy single-record lines and atomic batch frames.
+// An incomplete last frame is ignored with a warning; it is removed
+// before the next append, without rewriting any committed records.
+func (m *Manager) Load() ([]Record, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	data, err := os.ReadFile(m.path())
@@ -113,15 +155,33 @@ func (m *Manager) Load() (records []Record, warning string, err error) {
 	if err != nil {
 		return nil, "", err
 	}
-	for i, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	return decodeRecords(data)
+}
+
+func decodeRecords(data []byte) ([]Record, string, error) {
+	var records []Record
+	clean := bytes.LastIndexByte(data, '\n') + 1
+	warning := ""
+	if clean != len(data) {
+		warning = "compaction: ignored incomplete final frame"
+	}
+	for i, line := range bytes.Split(data[:clean], []byte{'\n'}) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var frame struct {
+			Records []Record `json:"records"`
+		}
+		if err := json.Unmarshal(line, &frame); err != nil {
+			return nil, "", fmt.Errorf("compaction: corrupt frame at line %d", i+1)
+		}
+		if frame.Records != nil {
+			records = append(records, frame.Records...)
 			continue
 		}
 		var r Record
-		if err := json.Unmarshal([]byte(line), &r); err != nil {
-			warning = fmt.Sprintf("compaction: dropped torn record at line %d", i+1)
-			break
+		if err := json.Unmarshal(line, &r); err != nil {
+			return nil, "", err
 		}
 		records = append(records, r)
 	}
@@ -166,6 +226,9 @@ func Threshold(contextTokens int, ratio float64) int {
 
 // Options for one compaction pass.
 type Options struct {
+	// SourceOffset maps retained message positions to sessionlog indices.
+	// Only original messages after the immutable summary prefix use it.
+	SourceOffset int
 	// ContextTokens is the resolved model context window (the ONLY
 	// denominator; budget.max_tokens never participates).
 	ContextTokens int
@@ -199,12 +262,13 @@ type Result struct {
 // belongs to it. Tool pairs stay inside their turn.
 type turn struct {
 	start, end int // [start, end)
+	complete   bool
 }
 
 func turnsOf(msgs []model.Message) []turn {
 	var out []turn
 	for i, m := range msgs {
-		if m.Role == model.RoleUser {
+		if m.Role == model.RoleUser && !isControl(m.Content) {
 			if len(out) > 0 && out[len(out)-1].end == 0 {
 				out[len(out)-1].end = i
 			}
@@ -214,7 +278,41 @@ func turnsOf(msgs []model.Message) []turn {
 	if len(out) > 0 {
 		out[len(out)-1].end = len(msgs)
 	}
+	for i := range out {
+		out[i].complete = completeTurn(msgs[out[i].start:out[i].end])
+	}
 	return out
+}
+
+func isControl(s string) bool {
+	return s == "System: you are repeating the same tool call with the same result. Change approach, or summarize and finish." ||
+		(strings.HasPrefix(s, "System: ") && strings.HasSuffix(s, ". Stop working and give a brief final summary of what was done."))
+}
+
+func completeTurn(msgs []model.Message) bool {
+	pending := map[string]bool{}
+	final := false
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			if tc.ID == "" || pending[tc.ID] {
+				return false
+			}
+			pending[tc.ID] = true
+			if tc.Function.Name != "agent_result" || !strings.HasPrefix(tc.ID, "subnotice-") {
+				final = false
+			}
+		}
+		if m.Role == model.RoleTool {
+			if !pending[m.ToolCallID] {
+				return false
+			}
+			delete(pending, m.ToolCallID)
+		}
+		if m.Role == model.RoleAssistant && len(m.ToolCalls) == 0 && strings.TrimSpace(m.Content) != "" {
+			final = true
+		}
+	}
+	return final && len(pending) == 0
 }
 
 // keepRecent is the number of trailing turns never folded (the
@@ -255,23 +353,20 @@ func Compact(msgs []model.Message, opt Options) Result {
 			res.microTouched = touched
 		}
 	}
-	// Under the threshold after micro (or nothing replaced): done.
-	over := TokenEstimate(work) > budget
-	if !over {
-		if res.Changed {
-			res.After = TokenEstimate(work)
-			res.Kept = len(work)
-			spans := coalesce(res.microTouched)
-			for _, sp := range spans {
-				res.NewRecords = append(res.NewRecords, Record{
-					Level: "micro", Span: sp, Kept: len(work),
-					Before: before, After: res.After,
-				})
-			}
-			if len(spans) > 0 {
-				res.Span = spans[len(spans)-1]
-			}
+	// Micro changes always have records, even if still over budget but
+	// no complete turn can safely be folded.
+	if res.Changed {
+		res.After = TokenEstimate(work)
+		res.Kept = len(work)
+		for _, sp := range coalesce(res.microTouched) {
+			span := []int{sp[0] + opt.SourceOffset, sp[1] + opt.SourceOffset}
+			res.NewRecords = append(res.NewRecords, Record{
+				Level: "micro", Span: span, Kept: len(work), Before: before, After: res.After,
+			})
+			res.Span = span
 		}
+	}
+	if TokenEstimate(work) <= budget {
 		return res
 	}
 
@@ -281,15 +376,16 @@ func Compact(msgs []model.Message, opt Options) Result {
 	// summary blocks are preserved ahead of the fold, never
 	// re-summarized.
 	var candidates []int
-	var prevSummary []model.Message
 	for i, t := range turns {
 		if i == len(turns)-1 {
 			break // in-flight turn — never folded
 		}
 		if isSummary(work[t.start]) {
-			prevSummary = append(prevSummary, work[t.start])
 			continue // already folded content
 		}
+		if !t.complete {
+			break
+		} // never fold across an unfinished/pair-unsafe turn
 		candidates = append(candidates, i)
 	}
 	// Keep the newest keepRecent completed turns unfolded.
@@ -297,8 +393,8 @@ func Compact(msgs []model.Message, opt Options) Result {
 	if foldCount <= 0 {
 		return res // nothing safe to fold
 	}
-	last := candidates[foldCount] // index of the first kept turn
-	start := candidates[0]        // first turn to fold
+	last := candidates[foldCount]       // index of the first kept turn
+	start := turns[candidates[0]].start // first message of the first folded turn
 	end := turns[last].start
 	// Never split a tool pair: the boundary is a user-message start.
 	for end < len(work) && work[end].Role != model.RoleUser {
@@ -347,38 +443,33 @@ func Compact(msgs []model.Message, opt Options) Result {
 	if len(toolNames) > 0 {
 		appendLine("- 工具: " + strings.Join(toolNames, ", "))
 	}
+	span := []int{start + opt.SourceOffset, end - 1 + opt.SourceOffset}
+	locator := fmt.Sprintf("\n原文: context_expand {\"from\":%d,\"to\":%d}", span[0], span[1])
+	refs := ""
 	if len(spillRefs) > 0 {
-		appendLine("- spill 引用: " + strings.Join(spillRefs, ", "))
+		refs = "\n- spill 引用: " + strings.Join(spillRefs, ", ")
 	}
-	summary := summaryMark + "\n" + sb.String() + "\n（用 context_expand 取回原文，context_search 检索）"
-	if len(summary) > SummaryLimit {
-		// Truncate at a line boundary inside the limit.
-		cut := summary[:SummaryLimit]
-		if i := strings.LastIndex(cut, "\n"); i > 0 {
-			cut = cut[:i]
-		}
-		summary = cut + "\n（摘要已截断；用 context_expand 取回原文）"
+	// A pointer is always present and all spill refs remain complete. If
+	// metadata itself cannot fit, leave the turn intact.
+	metadata := summaryMark + locator + refs
+	if len(metadata)+1 > SummaryLimit {
+		return res
 	}
+	summary := metadata + "\n" + clipUTF8(sb.String(), SummaryLimit-len(metadata)-1)
 
-	// Previous summary blocks stay byte-identical in front (prefix
-	// stability), the new block is appended after them.
-	kept := append([]model.Message{}, prevSummary...)
+	// Everything before the first folded turn is preserved verbatim:
+	// the system prompt at the head plus any summary blocks installed
+	// by earlier folds. Their bytes never change (prefix stability);
+	// the new block is appended after them.
+	kept := append([]model.Message{}, work[:start]...)
 	kept = append(kept, model.Message{Role: model.RoleUser, Content: summary})
 	kept = append(kept, work[end:]...)
 
-	// Micro placeholders applied to survivors persist independently of
-	// the turn fold (absolute spans).
-	for _, sp := range coalesce(res.microTouched) {
-		res.NewRecords = append(res.NewRecords, Record{
-			Level: "micro", Span: sp, Kept: len(kept),
-			Before: before, After: TokenEstimate(kept),
-		})
-	}
 	res.Changed = true
 	res.Level = "turn"
 	res.Messages = kept
 	res.Kept = len(kept)
-	res.Span = []int{start, end - 1}
+	res.Span = span
 	res.After = TokenEstimate(kept)
 	res.NewRecords = append(res.NewRecords, Record{
 		Level: "turn", Span: res.Span, Summary: summary, Kept: len(kept),
@@ -394,31 +485,19 @@ func microCompact(msgs []model.Message, turns []turn) []int {
 	var touched []int
 	for ti, t := range turns {
 		if ti == len(turns)-1 {
-			break // in-flight
+			break
+		} // in-flight
+		if !t.complete || isSummary(msgs[t.start]) {
+			continue
 		}
 		for i := t.start; i < t.end; i++ {
 			m := &msgs[i]
 			if m.Role != model.RoleTool || len(m.Content) <= large {
 				continue
 			}
-			orig := len(m.Content)
-			argsDigest := ""
-			// Find the matching tool_call for the argument digest.
-			for j := i - 1; j >= t.start; j-- {
-				for _, tc := range msgs[j].ToolCalls {
-					if tc.ID == m.ToolCallID {
-						sum := sha256.Sum256([]byte(tc.Function.Arguments))
-						argsDigest = hex.EncodeToString(sum[:4])
-					}
-				}
-			}
-			refs := spillRefsIn(m.Content)
-			ph := fmt.Sprintf("[旧工具输出已压缩] tool=%s args=%s 原长=%dB", m.Name, argsDigest, orig)
-			if len(refs) > 0 {
-				ph += " spill=" + strings.Join(refs, ",")
-			}
-			if len(ph) > PlaceholderLimit {
-				ph = ph[:PlaceholderLimit]
+			ph := microPlaceholder(*m, i, msgs)
+			if len(ph) > PlaceholderLimit || len(ph) >= len(m.Content) {
+				continue
 			}
 			m.Content = ph
 			m.ToolCalls = nil
@@ -503,112 +582,72 @@ func appendUnique(list []string, s string) []string {
 	return append(list, s)
 }
 
-// ApplyRecords rebuilds a compacted history from the full sessionlog
-// history and the persisted records (M7).
-//
-// Spans are ABSOLUTE indices into the full (uncompacted) history, so
-// reconstruction never accumulates shifted indices: micro spans mark
-// tool-result ranges to placeholder, turn spans mark ranges replaced
-// by a summary block. Later turn records are applied first-class (their
-// spans start after every earlier fold), and an existing summary block
-// is preserved verbatim because it lies before any later turn span.
-//
-// A missing/empty record list yields the full history. Malformed or
-// out-of-range records degrade to the FULL uncompacted history with a
-// warning (never a half-applied state).
+// ApplyRecords applies committed records in order to the original
+// sessionlog sequence (without the generated system message). Span
+// indices never shift: an origin map follows surviving messages, and
+// earlier summary blocks are preserved byte-for-byte.
 func ApplyRecords(full []model.Message, recs []Record) ([]model.Message, string) {
-	if len(recs) == 0 {
-		return full, ""
+	cur := append([]model.Message(nil), full...)
+	origin := make([]int, len(full))
+	for i := range origin {
+		origin[i] = i
 	}
-	// 1. Validate every record against the FULL history first.
+	fail := func(reason string) ([]model.Message, string) {
+		return full, "compaction: " + reason + "; using uncompacted history"
+	}
 	for _, r := range recs {
 		if len(r.Span) != 2 {
-			return full, "compaction: malformed span; using uncompacted history"
+			return fail("malformed span")
 		}
 		lo, hi := r.Span[0], r.Span[1]
-		if lo < 0 || hi >= len(full) || lo > hi {
-			return full, "compaction: span out of range; using uncompacted history"
+		if lo < 0 || hi < lo || hi >= len(full) {
+			return fail("span out of range")
 		}
 		switch r.Level {
 		case "micro":
+			for i, src := range origin {
+				if src < lo || src > hi || cur[i].Role != model.RoleTool || len(cur[i].Content) <= microLargeBytes {
+					continue
+				}
+				ph := microPlaceholder(cur[i], i, cur)
+				if len(ph) <= PlaceholderLimit && len(ph) < len(cur[i].Content) {
+					cur[i].Content = ph
+					cur[i].ToolCalls = nil
+				}
+			}
 		case "turn":
-			if r.Summary == "" {
-				return full, "compaction: empty turn summary; using uncompacted history"
+			if r.Summary == "" || !utf8.ValidString(r.Summary) {
+				return fail("invalid turn summary")
 			}
+			if full[lo].Role != model.RoleUser || isControl(full[lo].Content) ||
+				(hi+1 < len(full) && (full[hi+1].Role != model.RoleUser || isControl(full[hi+1].Content))) ||
+				!completeTurn(full[lo:hi+1]) {
+				return fail("unsafe turn boundary")
+			}
+			start, end := -1, -1
+			for i, src := range origin {
+				if src == lo {
+					start = i
+				}
+				if src == hi {
+					end = i
+				}
+			}
+			if start < 0 || end < start || end-start != hi-lo {
+				return fail("overlapping turn spans")
+			}
+			next := append([]model.Message(nil), cur[:start]...)
+			next = append(next, model.Message{Role: model.RoleUser, Content: r.Summary})
+			next = append(next, cur[end+1:]...)
+			ids := append([]int(nil), origin[:start]...)
+			ids = append(ids, -1)
+			ids = append(ids, origin[end+1:]...)
+			cur, origin = next, ids
 		default:
-			return full, "compaction: unknown record level; using uncompacted history"
+			return fail("unknown record level")
 		}
 	}
-
-	// 2. Collect turn spans (they partition the foldable front) and
-	// collect micro ranges (they decorate results that survive).
-	var turnRecs []Record
-	for _, r := range recs {
-		if r.Level == "turn" {
-			turnRecs = append(turnRecs, r)
-		}
-	}
-	sort.Slice(turnRecs, func(i, j int) bool { return turnRecs[i].Span[0] < turnRecs[j].Span[0] })
-
-	// 3. Build: everything before the first turn fold, then one summary
-	// block per turn record (in fold order), then the retained tail.
-	var out []model.Message
-	cursor := 0
-	for _, tr := range turnRecs {
-		lo, hi := tr.Span[0], tr.Span[1]
-		if lo < cursor {
-			return full, "compaction: overlapping turn spans; using uncompacted history"
-		}
-		out = append(out, full[cursor:lo]...)
-		out = append(out, model.Message{Role: model.RoleUser, Content: tr.Summary})
-		cursor = hi + 1
-	}
-	out = append(out, full[cursor:]...)
-
-	// 4. Apply micro placeholders by absolute span on the FULL history,
-	// then map them onto surviving messages by index identity.
-	placeholder := map[int]string{}
-	for _, r := range recs {
-		if r.Level != "micro" {
-			continue
-		}
-		for i := r.Span[0]; i <= r.Span[1] && i < len(full); i++ {
-			m := full[i]
-			if m.Role != model.RoleTool || len(m.Content) <= microLargeBytes {
-				continue
-			}
-			placeholder[i] = microPlaceholder(m, i, full)
-		}
-	}
-	if len(placeholder) > 0 {
-		// Survivor indices: positions in `out` that correspond to FULL
-		// indices. Walk the same partition used above.
-		survivor := map[int]int{} // out index -> full index (or -1)
-		fullIdx := 0
-		turnIdx := 0
-		for oi := 0; oi < len(out); oi++ {
-			if turnIdx < len(turnRecs) && fullIdx == turnRecs[turnIdx].Span[0] {
-				// summary block occupies this slot
-				survivor[oi] = -1
-				fullIdx = turnRecs[turnIdx].Span[1] + 1
-				turnIdx++
-				continue
-			}
-			survivor[oi] = fullIdx
-			fullIdx++
-		}
-		for oi := range out {
-			fi, ok := survivor[oi]
-			if !ok || fi < 0 {
-				continue
-			}
-			if ph, has := placeholder[fi]; has {
-				out[oi].Content = ph
-				out[oi].ToolCalls = nil
-			}
-		}
-	}
-	return out, ""
+	return cur, ""
 }
 
 const microLargeBytes = 600
@@ -620,7 +659,7 @@ func microPlaceholder(m model.Message, idx int, full []model.Message) string {
 	// text as the live path, so rebuilds are byte-identical).
 	argsDigest := ""
 	for j := idx - 1; j >= 0; j-- {
-		if full[j].Role == model.RoleUser {
+		if full[j].Role == model.RoleUser && !isControl(full[j].Content) {
 			break
 		}
 		for _, tc := range full[j].ToolCalls {
@@ -634,33 +673,15 @@ func microPlaceholder(m model.Message, idx int, full []model.Message) string {
 	if refs := spillRefsIn(m.Content); len(refs) > 0 {
 		ph += " spill=" + strings.Join(refs, ",")
 	}
-	if len(ph) > PlaceholderLimit {
-		ph = ph[:PlaceholderLimit]
-	}
 	return ph
 }
 
-// microCompactRange applies the micro transform to msgs[lo:hi].
-func microCompactRange(msgs []model.Message, lo, hi int) {
-	const large = 600
-	for i := lo; i < hi && i < len(msgs); i++ {
-		m := &msgs[i]
-		if m.Role != model.RoleTool || len(m.Content) <= large {
-			continue
-		}
-		if strings.HasPrefix(m.Content, "[旧工具输出已压缩]") {
-			continue
-		}
-		orig := len(m.Content)
-		refs := spillRefsIn(m.Content)
-		ph := fmt.Sprintf("[旧工具输出已压缩] tool=%s 原长=%dB", m.Name, orig)
-		if len(refs) > 0 {
-			ph += " spill=" + strings.Join(refs, ",")
-		}
-		if len(ph) > PlaceholderLimit {
-			ph = ph[:PlaceholderLimit]
-		}
-		m.Content = ph
-		m.ToolCalls = nil
+func clipUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

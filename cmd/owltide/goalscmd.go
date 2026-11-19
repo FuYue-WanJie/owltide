@@ -43,24 +43,18 @@ func runGoalsCmd(args []string) {
 	if dir == "" {
 		dir = storeDir()
 	}
-	m := goalplan.New(dir)
-	goals, err := m.GoalViews()
-	if err != nil {
-		must(err)
-	}
-	rep, err := m.Report("") // todo.md is session-scoped; the store report covers goals/plans
-	if err != nil {
-		must(err)
-	}
 
 	if asJSON {
-		out := struct {
-			Goals  []goalplan.GoalView `json:"goals"`
-			Report goalplan.Report     `json:"report"`
-		}{Goals: goals, Report: rep}
-		b, _ := json.MarshalIndent(out, "", "  ")
+		b, err := goalsJSON(dir)
+		if err != nil {
+			must(err)
+		}
 		fmt.Println(string(b))
 		return
+	}
+	goals, rep, err := goalsData(dir)
+	if err != nil {
+		must(err)
 	}
 
 	if len(goals) == 0 {
@@ -84,4 +78,33 @@ func runGoalsCmd(args []string) {
 			fmt.Printf("  %s: %s\n", e.File, e.Reason)
 		}
 	}
+}
+
+// goalsData is the single read behind both the text and the --json
+// forms (and the same goalplan views serve /api/goals and /api/plans).
+// todo.md is session-scoped, so the store report covers goals/plans.
+func goalsData(dir string) ([]goalplan.GoalView, goalplan.Report, error) {
+	m := goalplan.New(dir)
+	goals, err := m.GoalViews()
+	if err != nil {
+		return nil, goalplan.Report{}, err
+	}
+	rep, err := m.Report("")
+	if err != nil {
+		return nil, goalplan.Report{}, err
+	}
+	return goals, rep, nil
+}
+
+// goalsJSON renders the --json form: {"goals": [...], "report": {...}}.
+func goalsJSON(dir string) ([]byte, error) {
+	goals, rep, err := goalsData(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := struct {
+		Goals  []goalplan.GoalView `json:"goals"`
+		Report goalplan.Report     `json:"report"`
+	}{Goals: goals, Report: rep}
+	return json.MarshalIndent(out, "", "  ")
 }

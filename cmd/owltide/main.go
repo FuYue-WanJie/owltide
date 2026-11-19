@@ -353,13 +353,7 @@ func setup(resumeID string, router, api bool) (agent.Options, func(), *subagent.
 		// Read-only goal/plan views (P2b-M2): id/status/refs only —
 		// bodies stay on disk, fetched on demand by the future UI.
 		// P2b-M3: same read path as `owltide goals` (views.go).
-		apiSrv.State.GoalDocs = func() []goalplan.GoalView {
-			views, err := gpRef.GoalViews()
-			if err != nil {
-				return nil
-			}
-			return views
-		}
+		wireGoalPlanViews(apiSrv.State, gpRef)
 		apiSrv.State.Compactions = func() []compaction.Record {
 			recs, _, err := compMgr.Load()
 			if err != nil {
@@ -367,13 +361,7 @@ func setup(resumeID string, router, api bool) (agent.Options, func(), *subagent.
 			}
 			return recs
 		}
-		apiSrv.State.PlanDocs = func() []goalplan.PlanView {
-			views, err := gpRef.PlanViews()
-			if err != nil {
-				return nil
-			}
-			return views
-		}
+
 	}
 
 	// (compMgr is declared before the api block.)
@@ -776,7 +764,9 @@ func runServe(args []string) {
 			"(serve is localhost-only; override requires code, not a flag)")
 		os.Exit(2)
 	}
-	sv := serve.New(serve.Sessions{Dir: sessionsDir()}, &serve.State{})
+	state := &serve.State{}
+	wireGoalPlanViews(state, goalplan.New(storeDir()))
+	sv := serve.New(serve.Sessions{Dir: sessionsDir()}, state)
 	// Live wiring is only possible when this process also runs an
 	// agent; a bare `serve` shows persisted sessions and any state
 	// pushed via Publish. Wiring to a live manager arrives with the

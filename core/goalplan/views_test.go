@@ -7,6 +7,7 @@ package goalplan
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,79 @@ func TestGoalViewsWithPlans(t *testing.T) {
 	plans, err := m.PlanViews()
 	if err != nil || len(plans) != 1 || plans[0].Goal != g.ID {
 		t.Fatalf("plan views = %v err=%v", plans, err)
+	}
+}
+
+func TestReadViewsSkipBrokenDocuments(t *testing.T) {
+	m := newMgr(t)
+	g := mustCreateGoal(t, m, "ship", "Ship the feature")
+	if _, err := m.Create(KindPlan, "ship-steps", "s-test", "Implement", g.ID); err != nil {
+		t.Fatal(err)
+	}
+	wantGoals, err := m.GoalViews()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPlans, err := m.PlanViews()
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := map[string]string{
+		"goals/20260101-broken.md": "no frontmatter",
+		"plans/20260102-torn.md":   "---\nkind: plan\nid: p-0000",
+		"plans/20260103-yaml.md":   "---\nkind: [\n---\nbody",
+	}
+	for name, body := range broken {
+		if err := os.WriteFile(filepath.Join(m.Dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	goals, err := m.GoalViews()
+	if err != nil || !reflect.DeepEqual(goals, wantGoals) {
+		t.Fatalf("goal views = %+v, err = %v; want %+v", goals, err, wantGoals)
+	}
+	plans, err := m.PlanViews()
+	if err != nil || !reflect.DeepEqual(plans, wantPlans) {
+		t.Fatalf("plan views = %+v, err = %v; want %+v", plans, err, wantPlans)
+	}
+	if _, err := m.List(""); err == nil {
+		t.Fatal("List must remain strict for load/mutation callers")
+	}
+	rep, err := m.Report("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Goals != 2 || rep.Plans != 3 || len(rep.Invalid) != len(broken) {
+		t.Fatalf("report = %+v", rep)
+	}
+	for _, entry := range rep.Invalid {
+		if _, ok := broken[entry.File]; !ok || entry.Reason == "" {
+			t.Fatalf("unexpected invalid entry: %+v", entry)
+		}
+	}
+	for name, body := range broken {
+		got, err := os.ReadFile(filepath.Join(m.Dir, name))
+		if err != nil || string(got) != body {
+			t.Fatalf("broken file %s changed: %q, err = %v", name, got, err)
+		}
+	}
+}
+
+func TestReadViewsDirectoryErrors(t *testing.T) {
+	m := newMgr(t)
+	for _, kind := range []string{KindGoal, KindPlan} {
+		if err := os.WriteFile(filepath.Join(m.Dir, m.subdir(kind)), []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.GoalViews(); err == nil {
+		t.Fatal("GoalViews suppressed a directory error")
+	}
+	if _, err := m.PlanViews(); err == nil {
+		t.Fatal("PlanViews suppressed a directory error")
+	}
+	if _, err := m.Report(""); err == nil {
+		t.Fatal("Report suppressed a directory error")
 	}
 }
 

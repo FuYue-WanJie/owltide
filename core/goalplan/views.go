@@ -35,7 +35,7 @@ type PlanView struct {
 
 // GoalViews lists goals with their plan ids (same read path as serve).
 func (m *Manager) GoalViews() ([]GoalView, error) {
-	docs, err := m.List("")
+	docs, err := m.viewDocs("")
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +66,7 @@ func (m *Manager) GoalViews() ([]GoalView, error) {
 
 // PlanViews lists plans.
 func (m *Manager) PlanViews() ([]PlanView, error) {
-	docs, err := m.List(KindPlan)
+	docs, err := m.viewDocs(KindPlan)
 	if err != nil {
 		return nil, err
 	}
@@ -79,6 +79,44 @@ func (m *Manager) PlanViews() ([]PlanView, error) {
 		})
 	}
 	return out, nil
+}
+
+// viewDocs keeps read views available when individual documents are broken.
+// Report still counts and reports those files; List remains strict for callers
+// that load or mutate documents. Directory errors are never suppressed.
+func (m *Manager) viewDocs(kind string) ([]Doc, error) {
+	kinds := []string{KindGoal, KindPlan}
+	if kind != "" {
+		kinds = []string{kind}
+	}
+	var docs []Doc
+	for _, k := range kinds {
+		dir := filepath.Join(m.Dir, m.subdir(k))
+		entries, err := os.ReadDir(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+				continue
+			}
+			path := filepath.Join(dir, e.Name())
+			data, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			d, err := parse(path, e.Name(), string(data))
+			if err != nil {
+				continue
+			}
+			docs = append(docs, d)
+		}
+	}
+	sort.Slice(docs, func(i, j int) bool { return docs[i].FileName < docs[j].FileName })
+	return docs, nil
 }
 
 // Title is the first meaningful line of a document body (checkbox
@@ -136,11 +174,11 @@ func (m *Manager) Report(todoDir string) (Report, error) {
 			}
 			data, err := os.ReadFile(filepath.Join(dir, e.Name()))
 			if err != nil {
-				rep.Invalid = append(rep.Invalid, InvalidEntry{File: e.Name(), Reason: err.Error()})
+				rep.Invalid = append(rep.Invalid, InvalidEntry{File: m.subdir(kind) + "/" + e.Name(), Reason: err.Error()})
 				continue
 			}
 			if _, err := parse(filepath.Join(dir, e.Name()), e.Name(), string(data)); err != nil {
-				rep.Invalid = append(rep.Invalid, InvalidEntry{File: kind + "/" + e.Name(), Reason: err.Error()})
+				rep.Invalid = append(rep.Invalid, InvalidEntry{File: m.subdir(kind) + "/" + e.Name(), Reason: err.Error()})
 			}
 		}
 	}

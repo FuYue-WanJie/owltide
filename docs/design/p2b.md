@@ -60,7 +60,7 @@ todo: 无状态字段，勾选即完成；全勾 → plan 允许置 done
 
 - **P2b-M1**：格式 + 读写工具（goal_create/goal_update/plan_create/plan_update，todo 兼容升级）+ guard 保护 + 测试
 - **P2b-M2**：会话恢复注入 + context_refs 引用 + decisions 事件 + 测试
-- **P2b-M3**：`owltide goals` 列表命令 + store 报告集成
+- **P2b-M3**：`owltide goals [--json]` 列表命令 + store 报告集成 —— **已完成**。CLI、live API 和独立 serve 的 `/api/goals`、`/api/plans` 共用 `GoalViews` / `PlanViews`；坏文档不阻塞列表，健康报告列出错误但绝不修复或创建 store 文件。
 
 ### 1.6 已定的问题（2026-11-10）
 
@@ -123,37 +123,43 @@ todo: 无状态字段，勾选即完成；全勾 → plan 允许置 done
 两层压缩，均落盘可恢复（与 spill 同哲学）：
 
 - **Turn 级（已有）**：spill.Store 已把超长工具输出落盘、主上下文留摘录 + spill 引用；P2b 不动
-- **会话级（新增 compaction）**：当主上下文 token 数超过阈值（config 新字段 `budget.compact_at`，默认 0.7，**分母取自第 5 节解析出的 `context_tokens`**，不再用 `budget.max_tokens`），把最旧的已投递子代理结果对 + 已完成 turn 的工具记录折叠为一条 summary 消息
+- **会话级（compaction）**：主上下文估算 token 数（文本字节数 / 4）超过 `budget.compact_at × context_tokens` 时触发。默认比例 0.7，显式 0 关闭；**分母取自第 5 节解析出的 `context_tokens`，不使用 `budget.max_tokens`**。
+- **微压缩先行**：先把已完成轮次内旧的大工具输出替换为占位符，含工具名、参数摘要、原字节长度和完整 spill 引用；保留 tool_call/result 消息及配对标识。若仍超阈值，再把最早的完整轮次折叠为模板摘要。仅在 `Run` 轮次边界触发，保留最近的完整轮次及最新轮次，不处理进行中的轮次；内部循环提醒和收尾提示不另开轮次，缺失结果的工具批次和未完成轮次阻止跨越折叠。
+- **摘要只追加**：保留 system 消息和所有旧摘要块的原始字节；每次重折叠只在这些块之后追加一个新摘要块，既不重写、合并旧摘要，也不再次摘要旧摘要。模板取用户首行、最终回复首行、工具名，并保留可定位到 sessionlog 的原文闭区间和 spill 引用；不调用模型（M8 不做）。截断只裁正文且保持 UTF-8 有效；必保指针或引用无法放入上限时跳过该次折叠。
 
 ```go
 // core/compaction/compaction.go
 type Record struct {
-    At        time.Time `json:"ts"`
-    Span      []int     `json:"span"`       // 被折叠的消息序号区间（sessionlog 行号）
-    Summary   string    `json:"summary"`    // 折叠摘要（模型生成或模板）
-    Kept      int       `json:"kept"`       // 保留的最近消息数
+    TS      string `json:"ts"`
+    Level   string `json:"level"`             // micro | turn
+    Span    []int  `json:"span"`              // 原始 sessionlog 的零基消息索引，闭区间
+    Summary string `json:"summary,omitempty"` // 模板摘要，仅 turn 使用
+    Kept    int    `json:"kept"`
+    Before  int    `json:"before,omitempty"`  // 压缩前后 token 估算
+    After   int    `json:"after,omitempty"`
 }
 ```
 
-- 折叠摘要本身写入 `~/.owltide/compaction/<session>.jsonl`（一行一 Record），主日志不动——**sessionlog 仍是唯一事实源**，压缩只影响内存中的请求前缀
-- 摘要生成策略：M0 用模板拼接（每被折叠 turn：user 首句 + 最终 reply 首句 + 工具调用名列表），不烧 token；模型自摘要暂缓（原 M8，见下）
+- 折叠记录写入 `~/.owltide/compaction/<session>.jsonl`；一次完整压缩 pass 的 `records` 数组作为一个 JSONL frame 原子提交并 fsync，再安装内存视图。兼容旧的一行一 Record 格式。失败不安装半次 pass，也不发送成功事件；撕裂末尾被忽略且下次追加前只移除未提交字节，已提交 frame 和摘要字节不改。主日志不动——**sessionlog 仍是唯一事实源**，压缩只影响请求历史视图。
+- **原文回取工具**：`context_expand` 按摘要内的 `from` / `to` 原始消息索引从 sessionlog 只读回取，单页最多 8000 字节，用 `next_offset` 翻页；`context_search` 按子串检索完整 sessionlog，返回消息索引和摘录，再用 expand 回取。两者不读压缩后的摘要来冒充原文、不修改日志，声明 `CapReads`，注册到 router 允许列表。
 
 ### 3.2 写入位置
 
 - compaction 记录：~/.owltide/compaction/<session>.jsonl
 - 阈值配置：config.yaml `budget.compact_at`（比例，0 = 关闭；默认 0.7，分母 = 第 5 节 `context_tokens`）
-- 恢复：--resume 时按 compaction 记录重建折叠前缀（sessionlog 全量重建后应用 Record）
+- 恢复：`--resume` 先全量重建 sessionlog、补齐崩溃遗留的悬空工具调用，再依次应用压缩记录；区间始终使用原始 sessionlog 坐标（不含启动时生成的 system 消息），旧摘要按记录原字节装回。缺失记录时保留全文；无效/越界/拆对区间时警告并保留全文，同时停用该会话的后续压缩，防止在无效记录之后追加新折叠。
 
 ### 3.3 与现有机制的关系
 
-- **sessionlog**：只读其内容，不修改；重建顺序 = sessionlog 全量 → 应用 compaction 折叠 → 恢复出的历史与压缩时内存一致
+- **sessionlog**：只读其内容，不修改；异步结果的 tool_call/result 成对写入，压缩边界及处理投递队列时在写锁下取权威快照，保证 live 和恢复历史顺序一致。chat 保留同一个 Agent 实例。重建顺序 = sessionlog 全量 → 应用 compaction 折叠 → 恢复出的历史与压缩时内存一致；原文写入失败则停用压缩并向调用方报告错误。
 - **spill**：工具大输出已在 spill（摘录+引用），compaction 折叠时引用保留（折叠消息里保留 spill ref 列表，模型仍可 spill read 取回全文）
-- **prefix hash**：折叠发生在 turn 边界，折叠后前缀 hash 变化一次——providers 缓存失效一次是可接受的（与 RestoreHistory 同理）
+- **decisions**：每条成功提交的记录发送 `compaction` 事件，仅包含 `level/span/kept/before/after`，不含摘要或工具输出正文。
+- **prefix hash**：折叠发生在 turn 边界，模型请求的历史前缀发生变化；决策字段 `prefix_hash` 仅描述 system 消息和工具 schema，因此仍保持不变，不能用丢失 system 后的 hash 变化判断折叠成功。
 
 ### 3.4 里程碑拆分
 
-- **P2b-M6**：阈值检测 + turn 边界折叠 + compaction 记录落盘 + 模板摘要 + 测试
-- **P2b-M7**：--resume 重建应用折叠 + 测试
+- **P2b-M6**：阈值检测 + 微压缩先行 + turn 边界折叠 + 原子记录落盘 + 只追加模板摘要 + 原文工具 + 测试 —— **已完成**
+- **P2b-M7**：`--resume` 重建应用折叠 + 实际恢复入口下一次完整模型请求一致性测试；异步投递、多次折叠、微压缩、恢复后继续折叠回归 —— **已完成**
 - **P2b-M8**：模型自摘要——**暂缓**（已定：模板摘要先行）
 
 ### 3.5 已定的问题（2026-11-10）
@@ -344,10 +350,10 @@ type State string // pending | approved | denied | timeout | cancelled
 |----------|--------|------|------|
 | 1 | M11/M12 | 模型参数自动匹配（原排最后，提前：压缩阈值依赖 context_tokens） | — |
 | 2 | 权限服务 | 第 6 节，新（包名暂定 core/perm 或 internal/perm，随实现定） | — |
-| 3 | M1、M2 | goal/plan/todo 格式+工具+guard；会话恢复注入 + context_refs（M3 的 `owltide goals` 命令可延后） | 权限服务先于写工具类里程碑 |
+| 3 | M1、M2、M3（已完成） | goal/plan/todo 格式+工具+guard；会话恢复注入 + context_refs；`owltide goals [--json]` + 只读 store 报告 + CLI/serve 共用视图 | 权限服务先于写工具类里程碑 |
 | 4 | M6、M7 | compaction 折叠+落盘；resume 应用折叠（M8 自摘要暂缓） | M11/M12 |
 | 5 | M4、M5 | verifier 角色；verified 事件 + done 联动（软提示） | M1 |
 | 6 | M9 | 跨会话记忆（memory_save 走权限服务） | 权限服务 |
 
 - 约束：**权限服务完成后再做 serve 写接口和 UI 接入**（写接口的审批必须走权限服务，不另起炉灶）。
-- 未排期：M3 `owltide goals` 命令（延后）、M8 模型自摘要（暂缓）、M10 `owltide memories` 命令（原可选，未排期）。
+- 未排期：M8 模型自摘要（暂缓，本轮未做）、M10 `owltide memories` 命令（原可选，未排期）。

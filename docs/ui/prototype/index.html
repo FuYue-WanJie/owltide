@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>OwlTide</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side" aria-label="会话列表">
+    <div class="brand"><span id="brandShape"></span><b>OwlTide</b><small>v0.3</small></div>
+    <button class="fab" data-act="newSession"><span class="ms" data-ic="edit_square"></span>新会话</button>
+    <label class="search"><span class="ms" data-ic="search"></span><input id="q" type="search" autocomplete="off" aria-label="搜索会话"></label>
+    <nav class="slist" id="slist"></nav>
+    <div class="me"><div class="av">符</div><div class="tx"><b>符跃</b><small id="meModel"></small></div><button class="ib" data-act="settings" aria-label="设置" title="设置"><span class="ms" data-ic="settings"></span></button></div>
+  </aside>
+  <main class="main">
+    <header class="top" id="top"></header>
+    <div id="banner"></div>
+    <div class="thread" id="thread"><div class="col" id="col" aria-live="polite"></div></div>
+    <footer class="dock" id="dock">
+      <div id="task"></div>
+      <div class="comp">
+        <div class="menu hide" id="pal" role="listbox" style="position:absolute;left:0;right:0;bottom:calc(100% + 8px);max-width:none"></div>
+        <textarea id="input" rows="1" aria-label="消息" spellcheck="false"></textarea>
+        <div class="row">
+          <span id="compChips" style="display:flex;gap:4px;min-width:0;flex-wrap:nowrap;overflow:hidden"></span>
+          <span class="sp"></span>
+          <button class="send" id="send" data-act="send" aria-label="发送"></button>
+        </div>
+      </div>
+      <div class="stats" id="stats"></div>
+    </footer>
+  </main>
+</div>
+<div id="ov"></div>
+<script src="mock.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

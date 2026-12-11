@@ -139,6 +139,8 @@ type State struct {
 	PlanDocs func() []goalplan.PlanView
 	// Compactions lists the session's compaction records (P2b-M6/M7).
 	Compactions func() []compaction.Record
+	// Mode returns the current permission mode (phase 1); nil hides it.
+	Mode func() string
 }
 
 // SetWiring installs the snapshot functions (called once at startup).
@@ -184,6 +186,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/subagents", s.handleSubs)
 	mux.HandleFunc("GET /api/jobs", s.handleJobs)
 	mux.HandleFunc("GET /api/perm/allows", s.handleAllows)
+	mux.HandleFunc("GET /api/perm/mode", s.handlePermMode)
 	mux.HandleFunc("GET /api/goals", s.handleGoals)
 	mux.HandleFunc("GET /api/compactions", s.handleCompactions)
 	mux.HandleFunc("GET /api/plans", s.handlePlans)
@@ -445,6 +448,21 @@ func (s *Server) handleAllows(w http.ResponseWriter, _ *http.Request) {
 		list = []string{}
 	}
 	writeJSON(w, map[string]any{"allows": list})
+}
+
+// handlePermMode implements GET /api/perm/mode (phase 1): the current
+// permission mode, read-only. Mode changes are not accepted here (a web
+// answerer must never be able to escalate to auto); they arrive as
+// mode_changed SSE events when the local user switches.
+func (s *Server) handlePermMode(w http.ResponseWriter, _ *http.Request) {
+	mode := "workspace"
+	s.State.mu.Lock()
+	fn := s.State.Mode
+	s.State.mu.Unlock()
+	if fn != nil {
+		mode = fn()
+	}
+	writeJSON(w, map[string]any{"mode": mode})
 }
 
 // handlePermAnswer implements POST /api/permissions/{id}/answer (see

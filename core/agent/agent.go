@@ -18,6 +18,7 @@ import (
 	"github.com/FuYue-WanJie/owltide/core/decision"
 	"github.com/FuYue-WanJie/owltide/core/guard"
 	"github.com/FuYue-WanJie/owltide/core/model"
+	"github.com/FuYue-WanJie/owltide/core/permode"
 	"github.com/FuYue-WanJie/owltide/core/sessionlog"
 	"github.com/FuYue-WanJie/owltide/core/spill"
 	"github.com/FuYue-WanJie/owltide/core/tool"
@@ -70,6 +71,18 @@ type Options struct {
 	AllowedTools []string
 	// OnRouterViolation is the audit sink for executor-level refusals.
 	OnRouterViolation func(tool string)
+	// OnCatastrophic is the audit sink for hard-denied catastrophic
+	// commands (phase 1); the denial itself does not depend on it.
+	OnCatastrophic func(tool string)
+	// PermMode is the permission mode (phase 1). The zero value means
+	// workspace (legacy behavior). read-only refuses write/exec tools;
+	// workspace routes outside-workspace writes through
+	// RequestApproval; full and auto let them pass.
+	PermMode permode.Mode
+	// RequestApproval asks the permission service for an approval
+	// (phase 1). nil means no answerer: the request is refused (fail
+	// closed). In auto mode the service answers immediately.
+	RequestApproval func(kind, detail string) bool
 }
 
 // SetOnRunEnd wires the abort hook after construction (the sub-agent
@@ -562,6 +575,40 @@ func (a *Agent) execTool(ctx context.Context, tc model.ToolCall) decision.ToolRe
 		return rec
 	}
 	a.routerStrikes = 0 // an allowed call breaks the violation streak
+
+	// Phase 1 hard-deny backstop: catastrophic commands are refused in
+	// every permission mode (auto included) and audited.
+	if hardDeny(tc.Function.Name, json.RawMessage(tc.Function.Arguments)) {
+		rec := decision.ToolRecord{Name: tc.Function.Name, Error: "catastrophic command denied"}
+		a.logMsg(model.Message{
+			Role: model.RoleTool, Name: tc.Function.Name,
+			ToolCallID: tc.ID,
+			Content:    "命令被硬拒绝：属于灾难命令集合（对根目录递归删除、mkfs、对块设备 dd、关机重启、强推 main/master）。任何权限模式都不能放行。",
+		})
+		if a.opts.OnCatastrophic != nil {
+			a.opts.OnCatastrophic(tc.Function.Name)
+		}
+		return rec
+	}
+
+	// Phase 1 permission mode: read-only refuses writers/exec; workspace
+	// asks before writing outside the workspace (auto/full pass).
+	if denied, why := a.modeDeny(tc.Function.Name); denied {
+		rec := decision.ToolRecord{Name: tc.Function.Name, Error: "permission mode refusal"}
+		a.logMsg(model.Message{
+			Role: model.RoleTool, Name: tc.Function.Name, ToolCallID: tc.ID,
+			Content: why,
+		})
+		return rec
+	}
+	if needed, allowed := a.outsideWorkspaceApproval(tc.Function.Name, json.RawMessage(tc.Function.Arguments)); needed && !allowed {
+		rec := decision.ToolRecord{Name: tc.Function.Name, Error: "outside-workspace write denied"}
+		a.logMsg(model.Message{
+			Role: model.RoleTool, Name: tc.Function.Name, ToolCallID: tc.ID,
+			Content: "写工作区外文件需要审批，但审批被拒绝或无人应答（workspace 模式）。",
+		})
+		return rec
+	}
 
 	result, err := "tool not found", fmt.Errorf("tool %q not found", tc.Function.Name)
 	if t, ok := a.opts.Tools.Get(tc.Function.Name); ok {

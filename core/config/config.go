@@ -55,6 +55,10 @@ type Permissions struct {
 	// pending; expiry resolves it as a denial (state=timeout).
 	// <=0 means the 300s default.
 	TimeoutSec int `yaml:"timeout_sec"`
+	// Mode is the permission mode (phase 1): read-only | workspace |
+	// full | auto. Empty means workspace (legacy behavior); "auto" is
+	// the unattended mode. The CLI --mode/--yolo flag wins over this.
+	Mode string `yaml:"mode,omitempty"`
 }
 
 // Config is the on-disk configuration.

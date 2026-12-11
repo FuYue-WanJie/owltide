@@ -421,3 +421,81 @@ func TestChannelReadOnly(t *testing.T) {
 		t.Fatalf("blocked events = %d, want 2: %v", blocked, evs)
 	}
 }
+
+// ---- phase 1: auto mode ----
+
+type fakeAuto struct{ on bool }
+
+func (f *fakeAuto) IsAuto() bool { return f.on }
+
+// TestAutoApprovesApprovalKinds: in auto mode every approval-class
+// request resolves immediately as approved by "auto", with the normal
+// decisions event; ask_user gets the timeout semantic instead.
+func TestAutoApprovesApprovalKinds(t *testing.T) {
+	rec := &eventRecorder{}
+	svc := New(Options{Timeout: 5 * time.Second, Events: rec.sink})
+	svc.SetAutoer(&fakeAuto{on: true})
+	for _, kind := range []Kind{KindApproval, KindPlanApproval, KindMemorySave, Kind("goal_unblock")} {
+		req, err := svc.Ask(kind, testSource("s1"), map[string]string{"x": "y"})
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		if req.State != StateApproved || req.By != "auto" {
+			t.Fatalf("%s: state=%s by=%s, want approved/auto", kind, req.State, req.By)
+		}
+	}
+	req, err := svc.Ask(KindAskUser, testSource("s1"), map[string]any{"question": "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.State != StateTimeout || req.By != "auto" {
+		t.Fatalf("ask_user: state=%s by=%s, want timeout/auto", req.State, req.By)
+	}
+	// Every resolution is audited, payload-free.
+	events := rec.all()
+	if len(events) != 5 {
+		t.Fatalf("events = %d, want 5: %v", len(events), events)
+	}
+	for _, e := range events {
+		if _, leaked := e["payload"]; leaked {
+			t.Fatalf("event leaked payload: %v", e)
+		}
+		if e["by"] != "auto" {
+			t.Fatalf("event by = %v, want auto", e["by"])
+		}
+	}
+}
+
+// TestAutoOffKeepsPending: without auto the request stays pending.
+func TestAutoOffKeepsPending(t *testing.T) {
+	svc := New(Options{Timeout: 5 * time.Second})
+	svc.SetAutoer(&fakeAuto{on: false})
+	req, err := svc.Ask(KindApproval, testSource("s1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.State != StatePending {
+		t.Fatalf("state = %s, want pending", req.State)
+	}
+}
+
+// TestAutoNeverOverridesChannelReadOnly: social-channel sources stay
+// read-only even in auto mode (the channel check runs first).
+func TestAutoNeverOverridesChannelReadOnly(t *testing.T) {
+	rec := &eventRecorder{}
+	svc := New(Options{Timeout: 5 * time.Second, Events: rec.sink})
+	svc.SetAutoer(&fakeAuto{on: true})
+	src := Source{Agent: "bot", Session: "s1", Channel: "qq"}
+	if _, err := svc.Ask(KindApproval, src, nil); !errors.Is(err, ErrChannelReadOnly) {
+		t.Fatalf("err = %v, want ErrChannelReadOnly", err)
+	}
+	blocked := false
+	for _, e := range rec.all() {
+		if e["event"] == "permission_blocked" && e["reason"] == "channel_write_request" {
+			blocked = true
+		}
+	}
+	if !blocked {
+		t.Fatal("channel write attempt must be audited")
+	}
+}

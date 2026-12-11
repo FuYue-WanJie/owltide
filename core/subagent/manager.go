@@ -31,6 +31,7 @@ import (
 	"github.com/FuYue-WanJie/owltide/core/goalplan"
 	"github.com/FuYue-WanJie/owltide/core/guard"
 	"github.com/FuYue-WanJie/owltide/core/model"
+	"github.com/FuYue-WanJie/owltide/core/permode"
 	"github.com/FuYue-WanJie/owltide/core/sessionlog"
 	"github.com/FuYue-WanJie/owltide/core/spill"
 	"github.com/FuYue-WanJie/owltide/core/tool"
@@ -146,6 +147,13 @@ type ManagerOpts struct {
 	// queueing - the model decides whether to stop the current worker
 	// first or collect its result). Read-only roles are unaffected.
 	RouterMode bool
+	// PermMode is the session permission mode (phase 1); sub-agents
+	// inherit it so read-only refuses writes and workspace asks before
+	// leaving the workspace.
+	PermMode permode.Mode
+	// RequestApproval asks the permission service for an approval on
+	// behalf of a sub-agent; nil refuses (fail closed).
+	RequestApproval func(src perm.Source, kind, detail string) bool
 }
 
 // Session is one sub-agent instance.
@@ -731,6 +739,13 @@ func (m *Manager) runSession(ctx context.Context, s *Session) (string, error) {
 		Loop:      m.opts.Loop,
 		TodoDir:   m.opts.TodoDir,
 		SessLog:   m.subTranscript(s.ID), // sub/<id>/messages.jsonl
+		PermMode:  m.opts.PermMode,
+	}
+	if m.opts.RequestApproval != nil {
+		src := perm.Source{Agent: s.ID, Role: s.Role, Session: m.opts.SessionID}
+		opts.RequestApproval = func(kind, detail string) bool {
+			return m.opts.RequestApproval(src, kind, detail)
+		}
 	}
 	s.Agent = agent.New(opts)
 	summary, err := s.Agent.Run(ctx, s.Task)

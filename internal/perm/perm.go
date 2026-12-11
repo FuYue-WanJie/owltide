@@ -178,6 +178,8 @@ type Service struct {
 	// allows are the session-scoped, exact-argv command approvals
 	// ("本会话允许"). In-memory only; cleared on session end.
 	allows map[string]bool
+	// autoer is the permission-mode source (phase 1); nil = never auto.
+	autoer Autoer
 }
 
 // expiredMax caps the tombstone ring.
@@ -217,6 +219,20 @@ func New(opt Options) *Service {
 // Timeout returns the configured pending timeout.
 func (s *Service) Timeout() time.Duration { return s.timeout }
 
+// Autoer reports whether the runtime is in auto mode (phase 1). When
+// it returns true, Ask resolves approval-class requests immediately
+// through the "auto" answerer and ask_user with the timeout semantic.
+type Autoer interface {
+	IsAuto() bool
+}
+
+// SetAutoer installs the mode source consulted on every Ask.
+func (s *Service) SetAutoer(a Autoer) {
+	s.mu.Lock()
+	s.autoer = a
+	s.mu.Unlock()
+}
+
 // Ask registers a pending request and arms its timeout.
 func (s *Service) Ask(kind Kind, src Source, payload any) (Request, error) {
 	if kind == "" {
@@ -251,10 +267,34 @@ func (s *Service) Ask(kind Kind, src Source, payload any) (Request, error) {
 	})
 	s.reqs[id] = e
 	s.mu.Unlock()
+	// Phase 1 auto mode: answer approval-class requests immediately as
+	// the "auto" endpoint (the decision event is written by resolve).
+	// ask_user gets the documented timeout semantic instead of
+	// interrogating a human who is not there.
+	if s.auto() {
+		switch kind {
+		case KindApproval, KindPlanApproval, KindMemorySave, Kind("goal_unblock"):
+			out, _ := s.resolve(id, StateApproved, "auto")
+			return out.Request, nil
+		case KindAskUser:
+			// Timeout semantic: the model proceeds on its own
+			// assumptions. State=timeout is honest (nobody was asked).
+			out, _ := s.resolve(id, StateTimeout, "auto")
+			return out.Request, nil
+		}
+	}
 	if s.onPending != nil {
 		s.onPending(r)
 	}
 	return r, nil
+}
+
+// auto reports whether the runtime is in auto mode.
+func (s *Service) auto() bool {
+	s.mu.Lock()
+	a := s.autoer
+	s.mu.Unlock()
+	return a != nil && a.IsAuto()
 }
 
 // Answer resolves a pending request on behalf of one client. The

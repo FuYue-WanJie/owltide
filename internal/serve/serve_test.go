@@ -288,3 +288,28 @@ func TestGoalPlanEndpoints(t *testing.T) {
 		t.Fatalf("goals = %v", goals)
 	}
 }
+
+// TestPermModeEndpoint: GET /api/perm/mode is read-only and reflects
+// the wired provider (default workspace when none is wired).
+func TestPermModeEndpoint(t *testing.T) {
+	ts, sv := newTestServer(t)
+	get := func() string {
+		res, err := http.Get(ts.URL + "/api/perm/mode")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var m map[string]any
+		if err := json.NewDecoder(res.Body).Decode(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m["mode"].(string)
+	}
+	if got := get(); got != "workspace" {
+		t.Fatalf("default mode = %q", got)
+	}
+	sv.State.Mode = func() string { return "auto" }
+	if got := get(); got != "auto" {
+		t.Fatalf("wired mode = %q", got)
+	}
+}

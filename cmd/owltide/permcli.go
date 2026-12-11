@@ -80,6 +80,11 @@ func askViaPerm(svc *perm.Service, sessionID string,
 	if err != nil {
 		return "", err
 	}
+	// Auto mode (or any endpoint) may have resolved the request already:
+	// honor the terminal state without prompting the terminal.
+	if out, gerr := svc.Get(req.ID); gerr == nil && out.Request.State.Terminal() {
+		return askOutcome(out.Request.State, out.Request.Response, "", nil)
+	}
 	ans, aerr := askFn(question, choices)
 	if aerr == nil {
 		_, _ = svc.Respond(req.ID, ans, "cli")
@@ -90,10 +95,15 @@ func askViaPerm(svc *perm.Service, sessionID string,
 	if werr != nil {
 		return "", fmt.Errorf("ask_user: %w", werr)
 	}
-	switch out.Request.State {
+	return askOutcome(out.Request.State, out.Request.Response, ans, aerr)
+}
+
+// askOutcome maps a terminal ask_user state to the model-visible result.
+func askOutcome(state perm.State, response, ans string, aerr error) (string, error) {
+	switch state {
 	case perm.StateApproved:
-		if out.Request.Response != "" {
-			return out.Request.Response, nil
+		if response != "" {
+			return response, nil
 		}
 		return ans, nil
 	case perm.StateTimeout:
@@ -131,6 +141,11 @@ func confirmViaPerm(svc *perm.Service, src perm.Source,
 	req, err := svc.Ask(perm.KindApproval, src, map[string]any{"prompt": prompt})
 	if err != nil {
 		return false
+	}
+	// Auto mode (or another endpoint) may have answered already: honor
+	// the terminal state instead of prompting this terminal too.
+	if out, gerr := svc.Get(req.ID); gerr == nil && out.Request.State.Terminal() {
+		return out.Request.State == perm.StateApproved
 	}
 	ok := confirmFn(prompt)
 	state := perm.StateDenied

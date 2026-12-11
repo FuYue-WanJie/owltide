@@ -41,6 +41,17 @@ owltide unlock config:budget
 owltide changes --since=24h # 看 Agent 改了自己什么（含模型缓存命中率）
 ```
 
+### 自动通行（无人值守）
+
+`--yolo`（等价 `--mode auto`）或配置 `permissions.mode: auto` 让 Agent 在没人值守时也能连续工作：
+审批、计划审批、记忆保存、目标解锁都由 `auto` 应答端立即同意，`ask_user` 按超时语义返回
+（模型自行假设并写明）。四档模式：`read-only` / `workspace`（默认）/ `full` / `auto`，
+chat 内可用 `/mode` 切换（切到 auto 需二次确认）。
+
+auto **不是**关闭护栏：锁定项、预算上限、死循环检测、secretscan 门禁、社交入口只读和灾难命令
+集合（根目录递归删除、mkfs、块设备 dd、关机、强推 main）依然生效。建议把 auto 跑在容器或
+沙箱里（检测到容器环境时启动不再打印警告，但从不阻止）。
+
 - **工具**：read_file（带 sha256 锚定的 edit_file）、write_file、list_dir、run_shell（危险命令需终端确认）、todo（目标复述与死循环检测）。
 - **自进化工具**：统一走「校验 → 锁检查 → 写入 → git 提交 → 热重载 → 健康检查 → 失败回滚」。
 - **通行策略**：普通操作自动通行；危险命令（rm -rf、git push --force、改锁文件等）和受保护配置需要人确认或解锁——模型无法自证放行。

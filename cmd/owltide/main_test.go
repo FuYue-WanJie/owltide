@@ -8,27 +8,50 @@ import (
 )
 
 func TestParseFlags(t *testing.T) {
-	id, flags, rest, err := parseFlags([]string{"--resume", "20260102-150405", "do", "stuff"})
+	id, flags, rest, _, err := parseFlags([]string{"--resume", "20260102-150405", "do", "stuff"})
 	if err != nil || id != "20260102-150405" || len(rest) != 2 || rest[0] != "do" || flags["router"] {
 		t.Fatalf("space form: id=%q rest=%v router=%v err=%v", id, rest, flags["router"], err)
 	}
-	id, flags, rest, err = parseFlags([]string{"--router", "--resume=abc-1", "task"})
+	id, flags, rest, _, err = parseFlags([]string{"--router", "--resume=abc-1", "task"})
 	if err != nil || id != "abc-1" || len(rest) != 1 || !flags["router"] {
 		t.Fatalf("router+equals: id=%q rest=%v router=%v err=%v", id, rest, flags["router"], err)
 	}
-	id, flags, rest, err = parseFlags([]string{"plain"})
+	id, flags, rest, _, err = parseFlags([]string{"plain"})
 	if err != nil || id != "" || len(rest) != 1 || flags["router"] {
 		t.Fatalf("no flag: id=%q rest=%v", id, rest)
 	}
 }
 
+// TestParseFlagsMode: --mode/--yolo surface as the override; absent
+// means "use the config".
+func TestParseFlagsMode(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"task"}, ""},
+		{[]string{"--mode", "auto", "task"}, "auto"},
+		{[]string{"--mode=read-only", "task"}, "read-only"},
+		{[]string{"--yolo", "task"}, "auto"},
+	}
+	for _, c := range cases {
+		_, _, _, mode, err := parseFlags(c.args)
+		if err != nil || mode != c.want {
+			t.Errorf("parseFlags(%v) mode = %q, %v; want %q", c.args, mode, err, c.want)
+		}
+	}
+	if _, _, _, _, err := parseFlags([]string{"--mode"}); err == nil {
+		t.Fatal("--mode without a value must be rejected")
+	}
+}
+
 func TestParseFlagsRejectsBadIDs(t *testing.T) {
 	for _, bad := range []string{"../escape", "a/b", ".hidden", ""} {
-		if _, _, _, err := parseFlags([]string{"--resume=" + bad}); err == nil {
+		if _, _, _, _, err := parseFlags([]string{"--resume=" + bad}); err == nil {
 			t.Fatalf("id %q must be rejected", bad)
 		}
 	}
-	if _, _, _, err := parseFlags([]string{"--resume"}); err == nil {
+	if _, _, _, _, err := parseFlags([]string{"--resume"}); err == nil {
 		t.Fatal("missing value must be rejected")
 	}
 }

@@ -3,11 +3,11 @@
 本文件是 OwlTide 项目的工作日志 + 工作规则。每次推进会话开始时先读本文件恢复上下文；每次有实质进展时在「日志」追加一条。
 
 ## 当前状态
-- 分支 / 代码与设计：main，7427d53。P2b-M3/M6/M7 核对收尾完成，本日志单独提交。
-- 验证：go build ./...、go vet ./... 均退出 0；go test -count=1 ./... 和 go test -race -count=1 ./... 均 18 个包 ok、退出 0。
-- 下一步：停在本里程碑。真实模型冒烟已跳过，待补。
-- 卡住 / 待用户决定：无。
-- 现场：起始无已跟踪改动、无未推送提交；仅两个未跟踪的模拟压缩测试草稿，属于 M6，已整合为正式端到端测试。
+- 分支 / 代码与设计：main，cfda4de（origin/main 5590030，ahead 5）。P2b-M3/M6/M7 核对收尾完成。
+- 验证：go build ./...、go vet ./... 均退出 0；go test -count=1 ./... 和 go test -race -count=1 ./... 均 18 个包 ok、退出 0；阶段 0 真实模型冒烟已完成（见日志）。
+- 下一步：阶段 1（权限模式与自动通行）。
+- 推送阻塞：已解决。secretscan 命中确认为测试函数名，已在 scripts/secretscan-allow 按哈希放行；远端仍为 5590030，待本轮推送。
+- 现场：起始 WORKLOG.md 一处未提交修改（推送阻塞记录），已随本轮提交。
 
 （m3e 项目的工作日志在 `/workspace/WORKLOG.md`，两者独立维护。）
 
@@ -242,3 +242,12 @@ cmd/owltide/  CLI 入口（chat 交互 / run 一次性）
   - M2 `598afaa`：注入——active goal（陈述+未勾验收标准）与 active plan（步骤）经 [AUTO] 通道按次注入，稳定前缀后（前缀哈希不变，测试断言）；2000 字符上限（超限先首行摘要、再仅 id）；context_refs 支持 goal:<id>/plan:<id>（未知 id 报错不静默）；迁移写 goal_update/plan_update decisions 事件（id/from/to，无正文）；serve GET /api/goals、/api/plans（只读）
   - 测试：迁移表驱动（合法+非法 15 例）、open-todo 拒绝、blocked 原因必填、unblock 同意/拒绝/超时/Channel 四态、并发写 -race + 撕裂文件检查、临时文件清理、注入内容/顺序/预算降级/仅 id、事件形状（无正文）、store auto-commit 后续提交 changed=false（工作树干净）、前缀哈希不变、context_refs 未知 id 报错、legacy todo 升级保内容
   - 过程记录：M1 期间发现并修复 atomicWrite 临时文件名碰撞（同名 .tmp 并发 rename 失败，改 os.CreateTemp 唯一名）；.gitignore 事故后已锚定 /owltide，本批 git status --porcelain --ignored 每次提交前检查通过
+
+- [2026-12-12] 阶段 0 基线复核（基线 cfda4de，origin/main 5590030）：
+  - 环境：SSH 复用 dsh_config 的 owltide 密钥（github-owltide 别名），fetch 正常；go1.26.11；git safe.directory 已配置。
+  - 验证：go build ./...、go vet ./... 退出 0；go test -count=1 ./... 与 go test -race -count=1 ./... 均 18 包 ok、退出 0。
+  - secretscan：待推区间命中 core/compaction/recovery_test.go 的高熵测试函数名 TestSummaryUTF8AndSpillRefsSurviveDisk（38 字符、4.43 bits/char）。已核实非密钥，按项目机制在 scripts/secretscan-allow 加入 sha256 放行（文件不含明文）；扫描 clean。
+  - 真实模型冒烟（临时 HOME，用户端点，模型 nvidia/nemotron-3.5-lightning-30b-a3b）：单代理 read_file 全文 → --resume 触发 micro 压缩 → 再次 --resume 回放 1 个折叠 → context_search/context_expand 取回原文并写文件成功；router run 与 --resume 各一次成功（agent_start 委派 explore → agent_result 取回 → 复述结论）。
+  - 冒烟观察（非代码问题）：lightning 在 router 下会硬调被过滤工具，3 次拒绝后按规则停止，router_violation 事件写入 subagents.jsonl；moonshotai/kimi-k3.1-pro 在免费线路 504 不可用。过滤层、循环检测与预算回收均正常。
+  - 计数核对：decisions.jsonl token 非 0（单代理 8648/297、97101/15082；router 46354/2607、46183/1010）；subagents.jsonl 预算 reserved/released = 300000/300000（3 对），配平。
+  - 结论：未发现需要修复的代码问题。

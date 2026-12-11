@@ -3,11 +3,11 @@
 本文件是 OwlTide 项目的工作日志 + 工作规则。每次推进会话开始时先读本文件恢复上下文；每次有实质进展时在「日志」追加一条。
 
 ## 当前状态
-- 分支 / 代码与设计：main，cfda4de（origin/main 5590030，ahead 5）。P2b-M3/M6/M7 核对收尾完成。
-- 验证：go build ./...、go vet ./... 均退出 0；go test -count=1 ./... 和 go test -race -count=1 ./... 均 18 个包 ok、退出 0；阶段 0 真实模型冒烟已完成（见日志）。
-- 下一步：阶段 1（权限模式与自动通行）。
-- 推送阻塞：已解决。secretscan 命中确认为测试函数名，已在 scripts/secretscan-allow 按哈希放行；远端仍为 5590030，待本轮推送。
-- 现场：起始 WORKLOG.md 一处未提交修改（推送阻塞记录），已随本轮提交。
+- 分支 / 代码与设计：main，cfda4de 之后：阶段 0 复核 + 阶段 1 权限模式（见日志）。
+- 验证：go build ./...、go vet ./... 均退出 0；go test -count=1 ./... 和 go test -race -count=1 ./... 均全包 ok、退出 0。
+- 下一步：阶段 2（P2b-M4/M5 验收者 verifier）。
+- 推送：阶段 0 已推送；阶段 1 随本轮推送。
+- 现场：阶段 1 改动的文件见 WORKLOG 日志条目。
 
 （m3e 项目的工作日志在 `/workspace/WORKLOG.md`，两者独立维护。）
 
@@ -251,3 +251,11 @@ cmd/owltide/  CLI 入口（chat 交互 / run 一次性）
   - 冒烟观察（非代码问题）：lightning 在 router 下会硬调被过滤工具，3 次拒绝后按规则停止，router_violation 事件写入 subagents.jsonl；moonshotai/kimi-k3.1-pro 在免费线路 504 不可用。过滤层、循环检测与预算回收均正常。
   - 计数核对：decisions.jsonl token 非 0（单代理 8648/297、97101/15082；router 46354/2607、46183/1010）；subagents.jsonl 预算 reserved/released = 300000/300000（3 对），配平。
   - 结论：未发现需要修复的代码问题。
+
+- [2026-12-12] 阶段 1：权限模式与自动通行（设计：docs/design/phase1-permission-modes.md）：
+  - 新包 core/permode：四档 read-only / workspace / full / auto（空=workspace，yolo=auto 别名）+ 运行时 Holder（/mode 切换、变更回调）。
+  - 配置 permissions.mode；CLI --mode / --yolo（命令行优先）；启动醒目打印模式，非容器环境打印警告但不阻止；chat /mode 切换，升级到 auto 需终端二次确认（Channel/serve 不允许）。
+  - perm.Service.SetAutoer：auto 下 approval / plan_approval / memory_save / goal_unblock 立即以 by=auto 同意并写 permission 事件；ask_user 立即以 state=timeout/by=auto 返回超时语义；Channel 只读检查仍在最前。
+  - 执行器：read-only 拒绝写/执行类工具；workspace 对工作区外写请求审批（auto/full 放行）；灾难命令集合硬拒绝（core/tool/catastrophic.go），auto 不可越过，拒绝写 catastrophic_denied 事件。
+  - serve：GET /api/perm/mode 只读；模式变更推 mode_changed SSE（serve 不能切到 auto）。
+  - 测试：四档表驱动、auto 下 Channel 只读、灾难集合静态+动态 fail-closed、--mode 优先级、/mode 确认、serve 端点、perm auto 应答与事件；go build/vet、go test、go test -race 全绿。

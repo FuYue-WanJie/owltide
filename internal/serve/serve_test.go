@@ -313,3 +313,38 @@ func TestPermModeEndpoint(t *testing.T) {
 		t.Fatalf("wired mode = %q", got)
 	}
 }
+
+// TestMemoriesEndpoint: GET /api/memories is read-only and returns the
+// wired projection (ids and metadata only).
+func TestMemoriesEndpoint(t *testing.T) {
+	ts, sv := newTestServer(t)
+	res, err := http.Get(ts.URL + "/api/memories")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var empty map[string][]any
+	if err := json.NewDecoder(res.Body).Decode(&empty); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if _, ok := empty["memories"]; !ok {
+		t.Fatalf("missing memories key: %v", empty)
+	}
+	sv.State.Memories = func() []map[string]any {
+		return []map[string]any{{"id": "mem-x", "scope": "user", "status": "active"}}
+	}
+	res, err = http.Get(ts.URL + "/api/memories")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var got struct {
+		Memories []map[string]any `json:"memories"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Memories) != 1 || got.Memories[0]["id"] != "mem-x" {
+		t.Fatalf("memories = %v", got.Memories)
+	}
+}

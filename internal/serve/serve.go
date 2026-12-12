@@ -141,6 +141,9 @@ type State struct {
 	Compactions func() []compaction.Record
 	// Mode returns the current permission mode (phase 1); nil hides it.
 	Mode func() string
+	// Memories lists the cross-session memories (P2b-M10, read-only
+	// projection: ids and metadata, no bodies).
+	Memories func() []map[string]any
 }
 
 // SetWiring installs the snapshot functions (called once at startup).
@@ -187,6 +190,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/jobs", s.handleJobs)
 	mux.HandleFunc("GET /api/perm/allows", s.handleAllows)
 	mux.HandleFunc("GET /api/perm/mode", s.handlePermMode)
+	mux.HandleFunc("GET /api/memories", s.handleMemories)
 	mux.HandleFunc("GET /api/goals", s.handleGoals)
 	mux.HandleFunc("GET /api/compactions", s.handleCompactions)
 	mux.HandleFunc("GET /api/plans", s.handlePlans)
@@ -463,6 +467,22 @@ func (s *Server) handlePermMode(w http.ResponseWriter, _ *http.Request) {
 		mode = fn()
 	}
 	writeJSON(w, map[string]any{"mode": mode})
+}
+
+// handleMemories implements GET /api/memories (P2b-M10): the read-only
+// memory projection (ids/metadata; bodies stay on disk).
+func (s *Server) handleMemories(w http.ResponseWriter, _ *http.Request) {
+	var list []map[string]any
+	s.State.mu.Lock()
+	fn := s.State.Memories
+	s.State.mu.Unlock()
+	if fn != nil {
+		list = fn()
+	}
+	if list == nil {
+		list = []map[string]any{}
+	}
+	writeJSON(w, map[string]any{"memories": list})
 }
 
 // handlePermAnswer implements POST /api/permissions/{id}/answer (see

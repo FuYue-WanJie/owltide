@@ -59,7 +59,9 @@ func (g *Guard) paths() []string {
 	// documents live in the store (snapshot-committed), but the guard's
 	// rollback is the transaction-level backstop against run_shell
 	// tricks between model calls.
-	for _, sub := range []string{"goals", "plans"} {
+	// P2b-M9: memory entries are protected the same way (the model may
+	// write them only through memory_save, which commits them).
+	for _, sub := range []string{"goals", "plans", "memory"} {
 		dir := filepath.Join(g.Root, sub)
 		if entries, err := os.ReadDir(dir); err == nil {
 			for _, e := range entries {

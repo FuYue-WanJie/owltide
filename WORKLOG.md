@@ -3,10 +3,10 @@
 本文件是 OwlTide 项目的工作日志 + 工作规则。每次推进会话开始时先读本文件恢复上下文；每次有实质进展时在「日志」追加一条。
 
 ## 当前状态
-- 分支 / 代码与设计：main，阶段 0 复核 + 阶段 1 权限模式 + 阶段 2 verifier（见日志）。
+- 分支 / 代码与设计：main，阶段 0 复核 + 阶段 1 权限模式 + 阶段 2 verifier + 阶段 3 记忆（见日志）。
 - 验证：go build ./...、go vet ./... 均退出 0；go test -count=1 ./... 和 go test -race -count=1 ./... 均全包 ok、退出 0。
-- 下一步：阶段 3（P2b-M9/M10 跨会话记忆）。
-- 推送：阶段 0/1 已推送；阶段 2 随本轮推送。
+- 下一步：阶段 4（P2b-M8 模型自摘要，可选）。
+- 推送：阶段 0/1/2 已推送；阶段 3 随本轮推送。
 
 （m3e 项目的工作日志在 `/workspace/WORKLOG.md`，两者独立维护。）
 
@@ -264,3 +264,8 @@ cmd/owltide/  CLI 入口（chat 交互 / run 一次性）
   - 证据规则：agent_start 启动 verifier 必须带 context_refs（原始文件/命令输出/plan/goal 文档），否则拒绝；子代理深度 1，verifier 永远是新会话，不复用执行者上下文。parallel 没有 refs 通道，verifier 在 parallel 被拒绝（偏离 p2b 问题 4，已记录）。
   - M5：ParseVerdict（confirmed/rejected/inconclusive，兼容 refuted/partial 别名）→ verified 审计事件 {verdict, plan|goal, sub}（无 summary 正文）→ logs/verdicts.jsonl；plan_update 置 done 前查最新 verdict：默认软提示，verifier.require_for_done=true 时硬门槛（状态不变）。auto 模式不影响。
   - 测试：角色形状、证据拒绝/放行、verdict 解析表、verified 事件形状、软提示/硬门槛/confirmed/inconclusive、VerdictLog 追加与最后一条覆盖；全量 go build/vet/test/test -race 全绿。
+
+- [2026-12-12] 阶段 3：跨会话记忆（P2b-M9/M10，设计：docs/design/phase3-memory.md）：
+  - M9：新包 core/memory（Entry/Store；memory/<scope>/<id>.md，project 绑定工作目录哈希；Save 去重、Forget 软删除、Prune 清理归档、Render 注入）；memory_save 走权限服务 kind=memory_save（auto 立即同意、终端 y/N、超时拒绝），memory_forget 拒绝锁定项（memory:<id>.md）；记忆注入在启动时定型进稳定前缀（最多 20 条，超限 tags 词面 top-K，4000 字符预算）；guard 保护 memory/**/*.md；事件只有 id/scope。
+  - M10：owltide memories list|show|forget|prune；serve GET /api/memories 只读投影（无正文）。
+  - 测试：去重/跨 scope、注入范围与归档、超限 top-K、预算、锁定拒绝、前缀稳定、auto/非 auto 保存、serve 端点、CLI 冒烟；全量 go build/vet/test/test -race 全绿。

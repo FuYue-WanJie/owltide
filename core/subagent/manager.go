@@ -154,6 +154,10 @@ type ManagerOpts struct {
 	// RequestApproval asks the permission service for an approval on
 	// behalf of a sub-agent; nil refuses (fail closed).
 	RequestApproval func(src perm.Source, kind, detail string) bool
+	// OnVerdict receives a parsed verifier verdict with the session's
+	// context refs (plan/goal ids are extracted by the caller). The
+	// "verified" audit event is emitted regardless.
+	OnVerdict func(refs []string, verdict, sub string)
 }
 
 // Session is one sub-agent instance.
@@ -173,6 +177,10 @@ type Session struct {
 	// folded into the main log (repeat agent_result returns a ref).
 	Summary   string
 	Delivered bool
+	// Refs are the context_refs the session was started with (original
+	// evidence addresses). Verdicts are recorded against the plan/goal
+	// ids among them.
+	Refs []string
 
 	release func() // returns unused budget reservation to the parent
 }
@@ -760,6 +768,25 @@ func (m *Manager) runSession(ctx context.Context, s *Session) (string, error) {
 		m.setState(s, StateBudgetExhausted)
 	default:
 		m.setState(s, StateDone)
+	}
+	// P2b-M5: a verifier's structured verdict becomes a "verified"
+	// audit event (and, through OnVerdict, the persistent verdict log
+	// the plan-done gate reads). Unparseable summaries record nothing.
+	if s.Role == "verifier" {
+		if v, ok := ParseVerdict(summary); ok {
+			plans, goals := verdictRefs(s.Refs)
+			fields := map[string]any{"verdict": v, "sub": s.ID}
+			if len(plans) > 0 {
+				fields["plan"] = strings.Join(plans, ",")
+			}
+			if len(goals) > 0 {
+				fields["goal"] = strings.Join(goals, ",")
+			}
+			m.event("verified", fields)
+			if m.opts.OnVerdict != nil {
+				m.opts.OnVerdict(s.Refs, v, s.ID)
+			}
+		}
 	}
 	m.transfer("main") // defer-style release on every exit path
 	return summary, err

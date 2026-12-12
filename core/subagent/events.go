@@ -36,6 +36,13 @@ var eventFieldAllowlist = map[string]bool{
 	"tokens":         true, // int
 	"count":          true, // int
 	"resumed":        true, // bool
+	// verified event (P2b-M5): verdict word, plan/goal ids and the
+	// verifier's session id. Ids are generated tokens, the verdict is a
+	// closed vocabulary; no free-form content.
+	"verdict": true,
+	"plan":    true,
+	"goal":    true,
+	"sub":     true,
 }
 
 // AppendEvent writes one event line with ts; field keys outside the

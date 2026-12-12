@@ -553,8 +553,13 @@ func setup(resumeID string, router, api bool, modeOverride string) (agent.Option
 	// goals/plans.
 	gpRef = goalplan.New(st.Dir)
 	gp := gpRef
+	// P2b-M5: verifier verdicts persist under logs/ (never committed);
+	// the plan-done gate reads the latest one per plan.
+	verdictLog := goalplan.NewVerdictLog(platform.ConfigDir(home) + "/logs/verdicts.jsonl")
 	gpHooks := &goalplan.Hooks{
 		M: gp, SessionID: sessionID, Perm: permSvc,
+		Verdict:         verdictLog.LastFor,
+		RequireVerified: cfg.Verifier.RequireForDone,
 		Events: func(event string, fields map[string]any) {
 			_ = decision.AppendEvent(platform.ConfigDir(home)+"/logs", event, fields)
 		},
@@ -601,6 +606,11 @@ func setup(resumeID string, router, api bool, modeOverride string) (agent.Option
 		PermMode: permMode,
 		RequestApproval: func(src perm.Source, kind, detail string) bool {
 			return confirmViaPerm(permSvc, src, promptConfirm, detail)
+		},
+		OnVerdict: func(refs []string, verdict, sub string) {
+			if err := verdictLog.Append(refs, verdict, sub); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: verdict log:", err)
+			}
 		},
 		SessLog:      sessLog,
 		SubLogDir:    platform.ConfigDir(home) + "/logs/sub",

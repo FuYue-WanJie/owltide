@@ -652,3 +652,73 @@ func TestStoreAutoCommitLeavesGitClean(t *testing.T) {
 		t.Fatal("store git status not clean after auto-commit (work tree differs from HEAD)")
 	}
 }
+
+// ---- M5: verifier verdict gate ----
+
+// TestVerdictLogAppendLastFor: records are extracted from plan/goal refs,
+// last line wins and unrelated refs are ignored.
+func TestVerdictLogAppendLastFor(t *testing.T) {
+	vl := NewVerdictLog(filepath.Join(t.TempDir(), "logs", "verdicts.jsonl"))
+	if err := vl.Append([]string{"plan:p-1", "goal:g-1", "notes.md"}, "inconclusive", "sub-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := vl.Append([]string{"plan:p-1"}, "confirmed", "sub-b"); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := vl.LastFor("p-1"); !ok || v != "confirmed" {
+		t.Fatalf("p-1 = %q,%v; want confirmed", v, ok)
+	}
+	if _, ok := vl.LastFor("p-9"); ok {
+		t.Fatal("unknown plan must have no verdict")
+	}
+	// No refs means no record, not an error.
+	if err := vl.Append([]string{"notes.md"}, "confirmed", "sub-c"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPlanDoneVerdictGate: soft prompt by default, hard gate when
+// require_for_done is set, silent pass with a confirmed verdict.
+func TestPlanDoneVerdictGate(t *testing.T) {
+	m := newMgr(t)
+	p := mustCreatePlan(t, m, "gate", "- [x] step")
+	verdicts := map[string]string{}
+	h := &Hooks{M: m, SessionID: "s1", Verdict: func(id string) (string, bool) {
+		v, ok := verdicts[id]
+		return v, ok
+	}}
+
+	// Soft prompt: the plan is still set done, with a note.
+	out, err := (updateTool{h, KindPlan}).Call(context.Background(),
+		json.RawMessage(`{"id":"`+p.ID+`","status":"done","todos_done":true}`))
+	if err != nil || !strings.Contains(out, "提示") || !strings.Contains(out, "verifier") {
+		t.Fatalf("soft prompt: out=%q err=%v", out, err)
+	}
+
+	// Hard gate: refused, status unchanged.
+	p2 := mustCreatePlan(t, m, "gate2", "- [x] step")
+	h.RequireVerified = true
+	if _, err := (updateTool{h, KindPlan}).Call(context.Background(),
+		json.RawMessage(`{"id":"`+p2.ID+`","status":"done","todos_done":true}`)); err == nil {
+		t.Fatal("hard gate must refuse without a confirmed verdict")
+	}
+	if d, _ := m.Load(p2.ID); d.Status != StatusActive {
+		t.Fatalf("status = %s, want active (unchanged)", d.Status)
+	}
+
+	// Confirmed verdict passes silently.
+	verdicts[p2.ID] = VerdictConfirmed
+	out, err = (updateTool{h, KindPlan}).Call(context.Background(),
+		json.RawMessage(`{"id":"`+p2.ID+`","status":"done","todos_done":true}`))
+	if err != nil || strings.Contains(out, "提示") {
+		t.Fatalf("confirmed: out=%q err=%v", out, err)
+	}
+
+	// Non-confirmed verdicts do not satisfy the gate.
+	p3 := mustCreatePlan(t, m, "gate3", "- [x] step")
+	verdicts[p3.ID] = "inconclusive"
+	if _, err := (updateTool{h, KindPlan}).Call(context.Background(),
+		json.RawMessage(`{"id":"`+p3.ID+`","status":"done","todos_done":true}`)); err == nil {
+		t.Fatal("inconclusive verdict must not satisfy the hard gate")
+	}
+}

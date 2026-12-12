@@ -88,7 +88,8 @@ func (agentStart) Schema() tool.Definition {
 		Name: "agent_start",
 		Description: "Delegate a task to a sub-agent. Builtin roles: general (read-write executor; " +
 			"use for anything that writes files or runs commands), explore (read-only scout), " +
-			"review (read-only verdict), planner (read-only plan). mode=single: one task; " +
+			"review (read-only verdict), planner (read-only plan), verifier (independent read-only " +
+			"acceptance; requires context_refs with original evidence). mode=single: one task; " +
 			"mode=parallel: tasks[] with read-only roles only, each element " +
 			`a string (shared role) or an object, e.g. "tasks": ["check docs", ` +
 			`{"role":"explore","task":"scan core/"}]; mode=chain: steps[{role,task}], each output ` +
@@ -161,6 +162,21 @@ func (t agentStart) Call(ctx context.Context, args json.RawMessage) (string, err
 	return t.startSingle(ctx, a)
 }
 
+// checkVerifierEvidence enforces the verifier's evidence rule (P2b-M4):
+// the verifier only receives ORIGINAL material (files, command output,
+// plan/goal documents) via context_refs. A verifier launch without any
+// ref would have to trust the claimant's summary, so it is refused.
+// The verifier runs in a fresh session (sub-agents cannot spawn
+// sub-agents), so a plan's verifier can never reuse the executor's
+// context.
+func (m *Manager) checkVerifierEvidence(def agents.Def, refs []string) error {
+	if def.Name != "verifier" || len(refs) > 0 {
+		return nil
+	}
+	return fmt.Errorf("verifier 需要 context_refs 作为原始证据（如 plan:<id>、相关文件路径、spill:<id>）；" +
+		"不接受执行者的 summary。parallel 模式没有 context_refs，请改用 mode=single")
+}
+
 // withContextRefs prepends resolved context_refs to the task.
 func (t agentStart) withContextRefs(a startArgs) (string, error) {
 	if len(a.ContextRefs) == 0 {
@@ -185,6 +201,9 @@ func (t agentStart) startSingle(ctx context.Context, a startArgs) (string, error
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkVerifierEvidence(def, a.ContextRefs); err != nil {
+		return "", err
+	}
 	// Router discipline: one writer at a time. A second write task is
 	// refused (not queued) until the current one finishes or is
 	// stopped; read-only roles are never blocked. The check runs
@@ -207,7 +226,7 @@ func (t agentStart) startSingle(ctx context.Context, a startArgs) (string, error
 	s := &Session{
 		ID: newID(), Role: def.Name, Def: def, Task: task,
 		Mode: ModeSingle, State: StateQueued,
-		Started: m.now(), release: release,
+		Started: m.now(), release: release, Refs: a.ContextRefs,
 	}
 	if s.Reg, err = m.childRegistry(def, s); err != nil {
 		release()
@@ -357,6 +376,10 @@ func (t agentStart) startParallel(ctx context.Context, a startArgs) (string, err
 	results := make([]par, len(specs))
 	for i, sp := range specs {
 		def := sp.def
+		if err := m.checkVerifierEvidence(def, nil); err != nil {
+			release()
+			return "", err
+		}
 		reg, err := m.BuildRegistry(def)
 		if err != nil {
 			release()
@@ -452,6 +475,13 @@ func (t agentStart) startChain(ctx context.Context, a startArgs) (string, error)
 		if err != nil {
 			return "", fmt.Errorf("step %d: %v", i, err)
 		}
+		var stepRefs []string
+		if i == 0 {
+			stepRefs = a.ContextRefs
+		}
+		if err := m.checkVerifierEvidence(def, stepRefs); err != nil {
+			return "", fmt.Errorf("step %d: %v", i, err)
+		}
 		task := st.Task
 		if i == 0 {
 			task = firstCtx + task
@@ -462,7 +492,7 @@ func (t agentStart) startChain(ctx context.Context, a startArgs) (string, error)
 		s := &Session{
 			ID: newID(), Role: def.Name, Def: def, Task: task,
 			Mode: ModeChain, State: StateQueued,
-			Started: m.now(),
+			Started: m.now(), Refs: stepRefs,
 		}
 		if s.Reg, err = m.childRegistry(def, s); err != nil {
 			return "", fmt.Errorf("step %d: %v", i, err)

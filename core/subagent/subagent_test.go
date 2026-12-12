@@ -1788,3 +1788,94 @@ func TestContextRefKnownGoalResolves(t *testing.T) {
 		t.Fatalf("block missing goal content:\n%s", block)
 	}
 }
+
+// ---- M4/M5: verifier ----
+
+// TestVerifierRequiresEvidence: a verifier launch without context_refs is
+// refused (the summary of the claimant is not evidence); other roles and
+// verifier launches with refs are unaffected.
+func TestVerifierRequiresEvidence(t *testing.T) {
+	f := newFixture(t, nil, fxOpts{})
+	if err := f.m.checkVerifierEvidence(f.agents["verifier"], nil); err == nil {
+		t.Fatal("verifier without refs must be refused")
+	}
+	if err := f.m.checkVerifierEvidence(f.agents["verifier"], []string{"plan:p-1"}); err != nil {
+		t.Fatalf("verifier with refs: %v", err)
+	}
+	if err := f.m.checkVerifierEvidence(f.agents["explore"], nil); err != nil {
+		t.Fatalf("non-verifier role: %v", err)
+	}
+}
+
+// TestVerifierVerdictRecorded: a verifier sub-agent's structured verdict
+// lands as a "verified" audit event (plan id from context_refs, no summary
+// body) and reaches OnVerdict for the persistent log.
+func TestVerifierVerdictRecorded(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	planID := ""
+	script := func(_ int, req model.Request) string {
+		if strings.Contains(req.Messages[0].Content, "OwlTide verifier") {
+			return textReply("verdict: confirmed\nchecks:\n- re-ran the read-only checks\ngaps:\n- none")
+		}
+		mu.Lock()
+		n++
+		call := n
+		pid := planID
+		mu.Unlock()
+		if call == 1 {
+			return toolCall("cs1", "agent_start",
+				`{"role":"verifier","task":"verify the plan claim independently","mode":"single",`+
+					`"context_refs":["plan:`+pid+`"]}`)
+		}
+		return textReply("done")
+	}
+	f := newFixture(t, script, fxOpts{})
+	// Wire the goal/plan store and create a plan so the ref resolves.
+	gp := goalplan.New(f.cfgDir)
+	g, err := gp.Create(goalplan.KindGoal, "v-goal", "s", "verify me", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl, err := gp.Create(goalplan.KindPlan, "v-plan", "s", "- [ ] step", g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.opts.GoalPlan = gp
+	mu.Lock()
+	planID = pl.ID
+	mu.Unlock()
+	var gotRefs []string
+	var gotVerdict string
+	f.m.opts.OnVerdict = func(refs []string, verdict, sub string) {
+		mu.Lock()
+		gotRefs, gotVerdict = refs, verdict
+		mu.Unlock()
+	}
+	// Re-run the parent turn with the real plan id available.
+	f.parent.Run(context.Background(), "go verify")
+	waitIdle(t, f.m, nil)
+	mu.Lock()
+	refs, verdict := gotRefs, gotVerdict
+	mu.Unlock()
+	if verdict != VerdictConfirmed {
+		t.Fatalf("OnVerdict verdict = %q (refs %v)", verdict, refs)
+	}
+	found := false
+	for l := range readLines(filepath.Join(f.cfgDir, "logs", "subagents.jsonl")) {
+		var e map[string]any
+		if json.Unmarshal([]byte(l), &e) != nil || e["event"] != "verified" {
+			continue
+		}
+		found = true
+		if e["verdict"] != "confirmed" || e["plan"] != pl.ID {
+			t.Fatalf("verified event = %v", e)
+		}
+		if _, leaked := e["summary"]; leaked {
+			t.Fatal("verified event must not carry the summary body")
+		}
+	}
+	if !found {
+		t.Fatal("no verified event recorded")
+	}
+}

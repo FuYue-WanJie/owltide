@@ -61,6 +61,13 @@ type Permissions struct {
 	Mode string `yaml:"mode,omitempty"`
 }
 
+// Verifier configures the independent verifier (P2b-M4/M5).
+type Verifier struct {
+	// RequireForDone makes plan -> done require a confirmed verifier
+	// verdict. Default false: a soft prompt is appended instead.
+	RequireForDone bool `yaml:"require_for_done"`
+}
+
 // Config is the on-disk configuration.
 type Config struct {
 	Model       Model       `yaml:"model"`
@@ -68,6 +75,7 @@ type Config struct {
 	Budget      Budget      `yaml:"budget"`
 	Mode        string      `yaml:"mode"` // "": standard; "router": delegate-only
 	Permissions Permissions `yaml:"permissions"`
+	Verifier    Verifier    `yaml:"verifier"`
 	Logging     struct {
 		Decisions bool `yaml:"decisions"`
 	} `yaml:"logging"`

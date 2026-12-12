@@ -39,6 +39,12 @@ type Hooks struct {
 	// active. It must route through perm (kind goal_unblock) and may
 	// be nil in tests that pass forceApprove.
 	ConfirmUnblock func(goalID, reason string) (approved bool, err error)
+	// Verdict returns the latest verifier verdict for a plan id
+	// (P2b-M5); nil disables the plan-done check.
+	Verdict func(planID string) (string, bool)
+	// RequireVerified turns the plan-done soft prompt into a hard gate
+	// (config verifier.require_for_done).
+	RequireVerified bool
 }
 
 func (h *Hooks) event(name string, fields map[string]any) {
@@ -209,6 +215,26 @@ func (t updateTool) Call(_ context.Context, args json.RawMessage) (string, error
 		}
 	}
 
+	// P2b-M5: plan -> done consults the latest verifier verdict. Without
+	// a confirmed one the model gets a soft prompt (default) or a hard
+	// refusal (verifier.require_for_done). Auto mode never changes this.
+	softNote := ""
+	if t.kind == KindPlan && a.Status == StatusDone {
+		if d, err := t.h.M.Load(a.ID); err == nil && d.Status != StatusDone {
+			verdict, found := "", false
+			if t.h.Verdict != nil {
+				verdict, found = t.h.Verdict(d.ID)
+			}
+			if !found || verdict != VerdictConfirmed {
+				if t.h.RequireVerified {
+					return "", fmt.Errorf("plan %s 没有 confirmed verdict：verifier.require_for_done=true，"+
+						"请先用 verifier 子代理独立验收（context_refs 指向 plan:%s 和原始证据），再置 done", d.ID, d.ID)
+				}
+				softNote = "（提示：该计划没有 confirmed verdict，建议先用 verifier 子代理独立验收）"
+			}
+		}
+	}
+
 	d, from, needConfirm, err := t.h.M.SetStatus(a.ID, a.Status, func(planID string) (bool, error) {
 		if a.TodosDone != nil && *a.TodosDone {
 			// The model asserts all todos are done; the document must
@@ -235,7 +261,7 @@ func (t updateTool) Call(_ context.Context, args json.RawMessage) (string, error
 	t.h.event(t.kind+"_update", map[string]any{
 		"id": d.ID, "from": from, "to": d.Status,
 	})
-	return fmt.Sprintf("%s status: %s", d.ID, d.Status), nil
+	return fmt.Sprintf("%s status: %s%s", d.ID, d.Status, softNote), nil
 }
 
 // unblock runs the user-confirmed blocked -> active move through the

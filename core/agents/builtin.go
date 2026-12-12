@@ -18,7 +18,7 @@ import (
 // (builtin_version). When the shipped prompts/tools change, bump it:
 // existing files whose hash still matches ANY earlier shipped version
 // are upgraded in place; files the user has edited are left alone.
-const builtinVersion = 4
+const builtinVersion = 5
 
 // shippedHashes maps role name -> set of sha256 hex digests of every
 // builtin-rendered version of that role file (current and past).
@@ -89,13 +89,17 @@ func init() {
 	// v4: removes the worker role again (router delegates writes to
 	// general); the four remaining roles are unchanged in content,
 	// only the version header moves.
-	// v3 files carry the worker role: register the v3 general/explore/
-	// review/planner renders (with the v3 header) so untouched v3 files
-	// still upgrade in place to v4. The v3 worker file itself no longer
-	// matches any shipped hash set — it is treated as user content and
-	// left alone (a stale worker role file is inert: nothing references
-	// it).
-	for _, d := range v3Roles() {
+	// v5: adds the verifier role; the other roles are unchanged in
+	// content, only the version header moves.
+	// Older shipped files still upgrade in place: every role rendered at
+	// a previous version is registered in shippedHashes. The v3 set
+	// carried the worker role (now gone) and the v4 set did not carry
+	// verifier (a v4 verifier file never existed, so its hash simply
+	// matches nothing).
+	for _, d := range rolesAtVersion(3) {
+		registerShipped(d)
+	}
+	for _, d := range rolesAtVersion(4) {
 		registerShipped(d)
 	}
 	for _, d := range BuiltinRoles() {
@@ -103,14 +107,14 @@ func init() {
 	}
 }
 
-// v3Roles renders the four surviving roles exactly as v3 shipped them
-// (with builtin_version: 3 in the header) so their hashes join
-// shippedHashes and untouched v3 files upgrade to v4.
-func v3Roles() []Def {
-	v3 := BuiltinRoles()
-	out := make([]Def, 0, len(v3))
-	for _, d := range v3 {
-		d.BuiltinVersion = 3
+// rolesAtVersion renders the current roles with an older
+// builtin_version header, joining shippedHashes so untouched files of
+// that version upgrade in place.
+func rolesAtVersion(v int) []Def {
+	roles := BuiltinRoles()
+	out := make([]Def, 0, len(roles))
+	for _, d := range roles {
+		d.BuiltinVersion = v
 		out = append(out, d)
 	}
 	return out
@@ -166,6 +170,20 @@ func BuiltinRoles() []Def {
 				"edit project files. The final message is the plan itself.",
 			Tools:  []string{"read_file", "list_dir", "todo"},
 			Budget: Budget{MaxTurns: 8, MaxTokens: 60000, ToolTimeoutSec: 30},
+		},
+		{
+			Name:        "verifier",
+			Description: "Read-only independent verifier: re-checks a claim against original sources and returns a structured verdict. Parallelizable.",
+			Model:       "inherit",
+			Readonly:    true,
+			SystemPrompt: "You are the OwlTide verifier. You receive a claim and original evidence " +
+				"refs (files, command output). Re-verify each claim independently: read the original " +
+				"material and run the read-only checks yourself; never trust the claimant's summary. " +
+				"Answer with a structured verdict:\n" +
+				"verdict: <confirmed|rejected|inconclusive>\nchecks:\n- <what you ran and saw>\n" +
+				"gaps:\n- <what you could not verify>",
+			Tools:  []string{"read_file", "list_dir", "run_shell"},
+			Budget: Budget{MaxTurns: 10, MaxTokens: 100000, ToolTimeoutSec: 30},
 		},
 	}
 }

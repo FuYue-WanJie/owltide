@@ -214,3 +214,38 @@ func TestWritableBuiltinExists(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifierBuiltin: the verifier is a read-only role with the evidence
+// tools and a structured verdict prompt (P2b-M4).
+func TestVerifierBuiltin(t *testing.T) {
+	var v *Def
+	for _, d := range BuiltinRoles() {
+		if d.Name == "verifier" {
+			v = &d
+		}
+	}
+	if v == nil {
+		t.Fatal("verifier role missing from builtins")
+	}
+	if !v.Readonly {
+		t.Fatal("verifier must be read-only")
+	}
+	has := map[string]bool{}
+	for _, tl := range v.Tools {
+		has[tl] = true
+	}
+	for _, need := range []string{"read_file", "list_dir", "run_shell"} {
+		if !has[need] {
+			t.Fatalf("verifier missing %q", need)
+		}
+	}
+	for _, forbidden := range []string{"write_file", "edit_file"} {
+		if has[forbidden] {
+			t.Fatalf("verifier must not carry %q", forbidden)
+		}
+	}
+	if !strings.Contains(v.SystemPrompt, "verdict:") ||
+		!strings.Contains(v.SystemPrompt, "confirmed|rejected|inconclusive") {
+		t.Fatalf("verifier prompt lacks the structured verdict: %q", v.SystemPrompt)
+	}
+}
